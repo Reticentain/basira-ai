@@ -505,3 +505,130 @@ class TestQualityReportText:
         assert "confounded by severity mix" in md
         assert "n_FN" in md and "n_FP" in md
         assert "Small Error Counts (n < 30)" in md
+
+
+class TestNoiseMetricAndRobustnessReport:
+    def test_noise_metric_higher_for_noisy_and_not_increased_by_blur(self):
+        """Immerkaer noise_sigma must be higher for noisy images and not increased by blur."""
+        clean_img = create_synthetic_fundus_image(h=256, w=256, with_patterns=True)
+        noisy_img = apply_corruption(clean_img, "gaussian_noise", severity=3, seed=42)
+        blurred_img = apply_corruption(clean_img, "gaussian_blur", severity=3)
+
+        m_clean = compute_image_quality_metrics(clean_img)
+        m_noisy = compute_image_quality_metrics(noisy_img)
+        m_blur = compute_image_quality_metrics(blurred_img)
+
+        assert m_noisy["noise_sigma"] > m_clean["noise_sigma"] * 2.0, (
+            f"Expected noisy noise_sigma ({m_noisy['noise_sigma']}) >> clean ({m_clean['noise_sigma']})"
+        )
+        assert m_blur["noise_sigma"] <= m_clean["noise_sigma"] + 1e-6, (
+            f"Blur must not increase noise_sigma: blur={m_blur['noise_sigma']}, clean={m_clean['noise_sigma']}"
+        )
+
+    def test_noise_metric_all_black_zero(self):
+        black = np.zeros((128, 128, 3), dtype=np.uint8)
+        m = compute_image_quality_metrics(black)
+        assert m["noise_sigma"] == 0.0
+
+    def test_quality_gate_rejects_noisy_images_fitted_on_val_only(self):
+        """QualityGate with noise_sigma fitted on val must reject noisy images even if sharpness is high."""
+        rng = np.random.default_rng(7)
+        val_df = pd.DataFrame({
+            "sharpness": rng.normal(100.0, 10.0, size=200),
+            "noise_sigma": rng.uniform(0.5, 2.0, size=200),
+            "contrast": rng.normal(40.0, 4.0, size=200),
+            "retina_fill_fraction": rng.uniform(0.60, 0.70, size=200),
+            "mean_brightness": rng.normal(120.0, 10.0, size=200),
+        })
+        gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(val_df)
+        assert "reject_10%" in gate.noise_thresholds
+
+        # High sharpness (inflated by noise) + high noise_sigma -> must still be rejected
+        noisy_df = pd.DataFrame({
+            "sharpness": [500.0, 100.0],
+            "noise_sigma": [25.0, 1.0],
+            "contrast": [40.0, 40.0],
+            "retina_fill_fraction": [0.65, 0.65],
+            "mean_brightness": [120.0, 120.0],
+        })
+        dec = gate.predict(noisy_df)
+        assert bool(dec["is_reject_10%"][0]) is True
+        assert bool(dec["is_reject_10%"][1]) is False
+
+        # Round-trip serialization preserves noise_thresholds
+        restored = QualityGate.from_dict(gate.to_dict())
+        assert restored.noise_thresholds == gate.noise_thresholds
+
+    def test_robustness_markdown_format_and_no_unsupported_claims(self):
+        """Check signed delta (+0.0060, no '--'), frozen thresh columns, severity table, and no hard-coded claims."""
+        from scripts.robustness import generate_robustness_markdown
+
+        robustness_results = {
+            "eyepacs_test": {
+                "n_evaluated": 100,
+                "clean_baseline": {
+                    "auc": 0.9000,
+                    "sensitivity": 0.8500,
+                    "specificity": 0.9000,
+                    "n_total": 100,
+                    "n_valid": 100,
+                    "n_nan": 0,
+                    "worst_case_auc": 0.9000,
+                    "worst_case_sensitivity": 0.8500,
+                    "worst_case_specificity": 0.9000,
+                },
+                "corruptions": {
+                    "color_cast": [
+                        {
+                            "severity": 1,
+                            "auc": 0.9060,
+                            "sensitivity": 0.8550,
+                            "specificity": 0.9020,
+                            "n_total": 100,
+                            "n_valid": 100,
+                            "n_nan": 0,
+                            "worst_case_auc": 0.9060,
+                            "worst_case_sensitivity": 0.8550,
+                            "worst_case_specificity": 0.9020,
+                            "auc_drop": -0.0060,
+                            "worst_case_auc_drop": -0.0060,
+                            "gate_rejection_rate_10pct": 0.12,
+                        },
+                        {
+                            "severity": 5,
+                            "auc": 0.9060,
+                            "sensitivity": 0.8550,
+                            "specificity": 0.9020,
+                            "n_total": 100,
+                            "n_valid": 100,
+                            "n_nan": 0,
+                            "worst_case_auc": 0.9060,
+                            "worst_case_sensitivity": 0.8550,
+                            "worst_case_specificity": 0.9020,
+                            "auc_drop": -0.0060,
+                            "worst_case_auc_drop": -0.0060,
+                            "gate_rejection_rate_10pct": 0.25,
+                        },
+                    ]
+                },
+            }
+        }
+
+        md = generate_robustness_markdown("test_run", 0.2785, robustness_results)
+        assert "--0.0060" not in md
+        assert "+0.0060" in md
+        assert "Sens @ frozen thresh" in md
+        assert "Spec @ frozen thresh" in md
+        assert "microvascular" not in md.lower()
+        assert "clahe" not in md.lower()
+        assert "Corruption Severity Parameters" in md
+        assert "Per-Severity Results Across Datasets" in md
+        assert "Worst-Case Summary" in md
+
+    def test_quality_analysis_recompute_flag(self):
+        from scripts.quality_analysis import parse_args
+
+        args_default = parse_args(["--run-name", "r1"])
+        assert args_default.recompute is False
+        args_recomp = parse_args(["--run-name", "r1", "--recompute"])
+        assert args_recomp.recompute is True

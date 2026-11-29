@@ -37,6 +37,58 @@ CORRUPTION_TYPES = (
 
 SEVERITY_LEVELS = (1, 2, 3, 4, 5)
 
+CORRUPTION_SEVERITY_PARAMS: dict[str, dict[int, str]] = {
+    "gaussian_blur": {
+        1: "sigma=1.0 (k=7)",
+        2: "sigma=2.0 (k=13)",
+        3: "sigma=3.0 (k=19)",
+        4: "sigma=4.0 (k=25)",
+        5: "sigma=5.0 (k=31)",
+    },
+    "brightness_down": {
+        1: "scale=0.85",
+        2: "scale=0.70",
+        3: "scale=0.55",
+        4: "scale=0.40",
+        5: "scale=0.25",
+    },
+    "brightness_up": {
+        1: "scale=1.15",
+        2: "scale=1.30",
+        3: "scale=1.50",
+        4: "scale=1.75",
+        5: "scale=2.00",
+    },
+    "contrast": {
+        1: "factor=0.85",
+        2: "factor=0.70",
+        3: "factor=0.55",
+        4: "factor=0.40",
+        5: "factor=0.25",
+    },
+    "gaussian_noise": {
+        1: "std=8.0",
+        2: "std=16.0",
+        3: "std=28.0",
+        4: "std=44.0",
+        5: "std=64.0",
+    },
+    "jpeg_compression": {
+        1: "quality=75",
+        2: "quality=55",
+        3: "quality=35",
+        4: "quality=20",
+        5: "quality=8",
+    },
+    "color_cast": {
+        1: "R*1.12, G*0.94, B*0.94",
+        2: "R*1.25, G*0.86, B*0.86",
+        3: "R*1.45, G*0.76, B*0.76",
+        4: "R*1.70, G*0.64, B*0.64",
+        5: "R*2.00, G*0.50, B*0.50",
+    },
+}
+
 
 def apply_gaussian_blur(img_rgb: np.ndarray, severity: int) -> np.ndarray:
     """Apply Gaussian blur with increasing sigma (1 to 5)."""

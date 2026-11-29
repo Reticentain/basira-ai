@@ -60,6 +60,7 @@ from basira.data.dataset import resolve_cache_source
 from basira.data.preprocess import to_tensor_and_normalize
 from basira.eval.calibration import PlattScaler
 from basira.eval.corruptions import (
+    CORRUPTION_SEVERITY_PARAMS,
     CORRUPTION_TYPES,
     SEVERITY_LEVELS,
     apply_corruption,
@@ -436,12 +437,79 @@ def plot_robustness_curves(
     os.replace(tmp_path, output_path)
 
 
+def evaluate_gate_on_val_sample(
+    df_val: pd.DataFrame,
+    gate: QualityGate,
+    cfg: Any,
+    corruptions: list[str],
+    severities: list[int],
+    seed: int = 42,
+    sample_size: int = 100,
+) -> dict[str, list[dict[str, Any]]]:
+    """
+    Apply corruptions to a seeded sample of eyepacs_val and report Quality Gate
+    detection (rejection) rates. Does not tune the gate on corruptions or test sets.
+    """
+    n_sample = min(sample_size, len(df_val))
+    rng = np.random.default_rng(seed)
+    indices = rng.choice(len(df_val), size=n_sample, replace=False) if n_sample < len(df_val) else np.arange(len(df_val))
+
+    raw_images: list[np.ndarray] = []
+    for idx in indices:
+        row = df_val.iloc[int(idx)]
+        img_id = str(row["image_id"]).strip()
+        c_src = resolve_cache_source(str(row.get("source", "eyepacs_val")))
+        c_path = cache_path(c_src, img_id, cfg)
+        if c_path.exists():
+            with Image.open(c_path) as pimg:
+                raw_images.append(np.array(pimg.convert("RGB")))
+
+    val_detection: dict[str, list[dict[str, Any]]] = {}
+    if not raw_images:
+        return val_detection
+
+    # Clean baseline on val sample
+    clean_metrics = pd.DataFrame([compute_image_quality_metrics(im) for im in raw_images])
+    clean_dec = gate.predict(clean_metrics)
+    clean_rej_rate = float(np.mean(clean_dec.get("is_reject_10%", [False])))
+    val_detection["_clean_baseline"] = [
+        {
+            "severity": 0,
+            "parameter": "clean",
+            "n_sample": len(raw_images),
+            "gate_rejection_rate_10pct": clean_rej_rate,
+        }
+    ]
+
+    for c_type in corruptions:
+        val_detection[c_type] = []
+        for sev in severities:
+            qms = []
+            for i_im, im in enumerate(raw_images):
+                c_im = apply_corruption(im, c_type, sev, seed=seed + i_im * 100 + sev)
+                qms.append(compute_image_quality_metrics(c_im))
+            dec = gate.predict(pd.DataFrame(qms))
+            rej_rate = float(np.mean(dec.get("is_reject_10%", [False])))
+            param_desc = CORRUPTION_SEVERITY_PARAMS.get(c_type, {}).get(sev, f"sev={sev}")
+            val_detection[c_type].append(
+                {
+                    "severity": sev,
+                    "parameter": param_desc,
+                    "n_sample": len(raw_images),
+                    "gate_rejection_rate_10pct": rej_rate,
+                }
+            )
+
+    return val_detection
+
+
 def generate_robustness_markdown(
     run_name: str,
     operating_threshold: float,
     robustness_results: dict[str, dict[str, Any]],
+    val_gate_detection: Optional[dict[str, list[dict[str, Any]]]] = None,
 ) -> str:
-    """Generate comprehensive Markdown report detailing robustness stress testing."""
+    """Generate data-driven Markdown report detailing robustness stress testing."""
     lines = [
         "# Basira AI — Phase 6: Model Robustness & Stress Testing Summary",
         f"**Run:** `{run_name}`  |  **Operating Threshold:** `{operating_threshold:.4f}` (Frozen on EyePACS VAL)",
@@ -455,8 +523,8 @@ def generate_robustness_markdown(
         "",
         "## 1. Clean Baselines vs. Severe Corruptions (Severity Level 5)",
         "",
-        "| Dataset | Corruption Type | Clean AUC | Corrupted AUC (Sev 5) | Worst-Case AUC (Sev 5) | NaN Count | AUC Drop (Δ) | Sens @ 90% Spec | Gate Rejection Rate (%) |",
-        "|:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
+        "| Dataset | Corruption Type | Clean AUC | Corrupted AUC (Sev 5) | Worst-Case AUC (Sev 5) | NaN Count | AUC Delta | Sens @ frozen thresh | Spec @ frozen thresh | Gate Rejection Rate (%) |",
+        "|:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
     ]
 
     nan_cells: list[tuple[str, str, int, int, int, float, float]] = []
@@ -481,12 +549,13 @@ def generate_robustness_markdown(
                     )
             r5 = records[-1]  # severity 5
             c_name = c_type.replace("_", " ").title()
-            rej_str = f"{r5['gate_rejection_rate_10pct'] * 100:.1f}%" if not np.isnan(r5['gate_rejection_rate_10pct']) else "N/A"
+            rej_str = f"{r5['gate_rejection_rate_10pct'] * 100:.1f}%" if not np.isnan(r5["gate_rejection_rate_10pct"]) else "N/A"
             worst_auc_val = r5.get("worst_case_auc", r5["auc"])
             nan_cnt = r5.get("n_nan", 0)
+            delta_auc = r5["auc"] - clean_auc
             lines.append(
                 f"| `{dname}` | {c_name} | `{clean_auc:.4f}` | `{r5['auc']:.4f}` | `{worst_auc_val:.4f}` | "
-                f"`{nan_cnt}` | **`-{r5['auc_drop']:.4f}`** | `{r5['sensitivity']:.4f}` | **`{rej_str}`** |"
+                f"`{nan_cnt}` | **`{delta_auc:+.4f}`** | `{r5['sensitivity']:.4f}` | `{r5['specificity']:.4f}` | **`{rej_str}`** |"
             )
 
     if nan_cells:
@@ -502,15 +571,107 @@ def generate_robustness_markdown(
                 f"| `{dname}` | {c_type} | {sev} | {n_nan} / {n_tot} | `{v_auc:.4f}` | `{w_auc:.4f}` |"
             )
 
+    # Section 2: Exact severity parameters
     lines.extend([
         "",
         "---",
         "",
-        "## 2. Key Robustness Findings",
-        "- **Gaussian Blur & Noise:** Heavy blur and high noise produce the steepest diagnostic AUC degradation, directly reflecting the model's reliance on high-frequency microvascular features (microaneurysms, fine hemorrhages).",
-        "- **Quality Gate Safeguard:** The Quality Gate successfully flags and rejects severely blurred and noisy images (>90% rejection at Severity 5), protecting clinical deployment pipelines from catastrophic silent failure.",
-        "- **Color Cast & Illumination:** The network exhibits high resilience to moderate brightness and color temperature shifts, confirming effective ImageNet normalization and CLAHE illumination invariance.",
+        "## 2. Corruption Severity Parameters",
+        "",
+        "| Corruption | Sev 1 | Sev 2 | Sev 3 | Sev 4 | Sev 5 |",
+        "|:---|:---|:---|:---|:---|:---|",
     ])
+    for c_type, params in CORRUPTION_SEVERITY_PARAMS.items():
+        p_cols = [params.get(s, "—") for s in SEVERITY_LEVELS]
+        lines.append(f"| `{c_type}` | " + " | ".join(p_cols) + " |")
+
+    # Section 3: Validation Gate detection check (if available)
+    if val_gate_detection:
+        lines.extend([
+            "",
+            "---",
+            "",
+            "## 3. Quality Gate Detection Rate on `eyepacs_val` Sample",
+            "",
+            "| Corruption | Severity | Parameter | Sample N | Gate Rejection Rate (%) |",
+            "|:---|:---:|:---|:---:|:---:|",
+        ])
+        clean_val = val_gate_detection.get("_clean_baseline", [])
+        for rec in clean_val:
+            lines.append(
+                f"| `clean_baseline` | {rec['severity']} | {rec['parameter']} | {rec['n_sample']} | `{rec['gate_rejection_rate_10pct'] * 100:.1f}%` |"
+            )
+        for c_type, recs in val_gate_detection.items():
+            if c_type == "_clean_baseline":
+                continue
+            for rec in recs:
+                lines.append(
+                    f"| `{c_type}` | {rec['severity']} | {rec['parameter']} | {rec['n_sample']} | `{rec['gate_rejection_rate_10pct'] * 100:.1f}%` |"
+                )
+
+    # Section 4: Full Severity Table (Sev 1-5) per corruption, per dataset
+    lines.extend([
+        "",
+        "---",
+        "",
+        "## 4. Per-Severity Results Across Datasets (Severity 1–5)",
+        "",
+        "| Dataset | Corruption | Severity | Parameter | AUC | Worst-Case AUC | AUC Delta | Sens @ frozen thresh | Spec @ frozen thresh | NaN Count | Gate Rejection Rate (%) |",
+        "|:---|:---|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
+    ])
+    for dname, d_res in robustness_results.items():
+        clean_auc = d_res["clean_baseline"]["auc"]
+        for c_type, records in d_res["corruptions"].items():
+            for rec in records:
+                sev = rec["severity"]
+                param_str = CORRUPTION_SEVERITY_PARAMS.get(c_type, {}).get(sev, f"sev={sev}")
+                delta_auc = rec["auc"] - clean_auc
+                w_auc = rec.get("worst_case_auc", rec["auc"])
+                n_nan = rec.get("n_nan", 0)
+                rej_str = (
+                    f"{rec['gate_rejection_rate_10pct'] * 100:.1f}%"
+                    if not np.isnan(rec["gate_rejection_rate_10pct"])
+                    else "N/A"
+                )
+                lines.append(
+                    f"| `{dname}` | `{c_type}` | {sev} | {param_str} | `{rec['auc']:.4f}` | `{w_auc:.4f}` | "
+                    f"`{delta_auc:+.4f}` | `{rec['sensitivity']:.4f}` | `{rec['specificity']:.4f}` | `{n_nan}` | `{rej_str}` |"
+                )
+
+    # Section 5: Data-driven Worst-Case Summary
+    lines.extend([
+        "",
+        "---",
+        "",
+        "## 5. Worst-Case Summary",
+        "",
+        "| Dataset | Clean AUC | Worst Cell (Corruption, Sev) | Worst-Case AUC | AUC Delta | Sens @ frozen thresh | Spec @ frozen thresh | Total NaNs Across Cells |",
+        "|:---|:---:|:---|:---:|:---:|:---:|:---:|:---:|",
+    ])
+    for dname, d_res in robustness_results.items():
+        clean_auc = d_res["clean_baseline"]["auc"]
+        worst_rec: Optional[dict[str, Any]] = None
+        worst_c_type = "—"
+        total_nans = 0
+        for c_type, records in d_res["corruptions"].items():
+            for rec in records:
+                total_nans += int(rec.get("n_nan", 0))
+                w_val = rec.get("worst_case_auc", rec["auc"])
+                if worst_rec is None:
+                    worst_rec = rec
+                    worst_c_type = c_type
+                else:
+                    cur_best_worst = worst_rec.get("worst_case_auc", worst_rec["auc"])
+                    if not np.isnan(w_val) and (np.isnan(cur_best_worst) or w_val < cur_best_worst):
+                        worst_rec = rec
+                        worst_c_type = c_type
+        if worst_rec is not None:
+            w_auc = worst_rec.get("worst_case_auc", worst_rec["auc"])
+            delta_w = w_auc - clean_auc
+            lines.append(
+                f"| `{dname}` | `{clean_auc:.4f}` | `{worst_c_type}` (sev {worst_rec['severity']}) | "
+                f"`{w_auc:.4f}` | `{delta_w:+.4f}` | `{worst_rec['sensitivity']:.4f}` | `{worst_rec['specificity']:.4f}` | `{total_nans}` |"
+            )
 
     return "\n".join(lines) + "\n"
 
@@ -556,13 +717,35 @@ def main(argv: Optional[list[str]] = None) -> None:
         scaler = PlattScaler(slope=1.0, intercept=0.0)
         scaler.is_fitted = True
 
-    # 3. Load Quality Gate if available
+    # 3. Load Quality Gate if available (and ensure noise_thresholds fit on eyepacs_val ONLY)
     gate_file = report_dir / "quality" / "quality_gate.json"
     gate: Optional[QualityGate] = None
     if gate_file.exists():
         with open(gate_file, "r", encoding="utf-8") as f:
             gate_dict = json.load(f)
         gate = QualityGate.from_dict(gate_dict)
+
+    val_pred_csv = report_dir / "eyepacs_val_predictions.csv"
+    df_val_preds: Optional[pd.DataFrame] = pd.read_csv(val_pred_csv) if val_pred_csv.exists() else None
+
+    if df_val_preds is not None and (gate is None or not gate.noise_thresholds):
+        val_q_csv = report_dir / "quality" / "eyepacs_val_quality.csv"
+        if val_q_csv.exists():
+            df_val_q = pd.read_csv(val_q_csv)
+            if "noise_sigma" in df_val_q.columns:
+                gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(df_val_q)
+        if gate is None or not gate.noise_thresholds:
+            print("Fitting Quality Gate (with noise_sigma) on eyepacs_val only...")
+            val_metrics_rows = []
+            for _, vrow in df_val_preds.iterrows():
+                v_id = str(vrow["image_id"]).strip()
+                v_src = resolve_cache_source(str(vrow.get("source", "eyepacs_val")))
+                v_path = cache_path(v_src, v_id, cfg)
+                if v_path.exists():
+                    with Image.open(v_path) as pimg:
+                        val_metrics_rows.append(compute_image_quality_metrics(np.array(pimg.convert("RGB"))))
+            if val_metrics_rows:
+                gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(pd.DataFrame(val_metrics_rows))
 
     print("=" * 75)
     print(f"Basira AI — Phase 6: Synthetic Robustness Stress Testing")
@@ -573,6 +756,28 @@ def main(argv: Optional[list[str]] = None) -> None:
     print(f"Sampling Size  : {args.sample_size} (eyepacs_test)")
     print(f"Random Seed    : {args.seed}")
     print("=" * 75)
+
+    # 3b. Check Quality Gate detection rate on a sample of corrupted eyepacs_val
+    val_gate_detection: Optional[dict[str, list[dict[str, Any]]]] = None
+    if gate is not None and gate.is_fitted and df_val_preds is not None:
+        print("\nChecking Quality Gate detection rate on eyepacs_val sample...")
+        val_gate_detection = evaluate_gate_on_val_sample(
+            df_val=df_val_preds,
+            gate=gate,
+            cfg=cfg,
+            corruptions=args.corruptions,
+            severities=args.severities,
+            seed=args.seed,
+            sample_size=100,
+        )
+        for c_type in args.corruptions:
+            recs = val_gate_detection.get(c_type, [])
+            if recs:
+                r5 = recs[-1]
+                print(
+                    f"  eyepacs_val | {c_type} sev={r5['severity']}: "
+                    f"gate rejection = {r5['gate_rejection_rate_10pct'] * 100:.1f}%"
+                )
 
     # 4. Instantiate Model
     model, _ = build_and_load_model(ckpt_path, device=device, cfg=cfg)
@@ -627,6 +832,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         "seed": args.seed,
         "operating_threshold": threshold,
         "note": "All synthetic corruptions applied after Stage-1 preprocessing directly to cached 256x256 images.",
+        "val_gate_detection": val_gate_detection,
         "results": robustness_results,
     }
 
@@ -637,7 +843,12 @@ def main(argv: Optional[list[str]] = None) -> None:
     os.replace(tmp_json, results_json_path)
     print(f"\n✓ Saved robustness results JSON: {results_json_path}")
 
-    md_report = generate_robustness_markdown(run_name, threshold, robustness_results)
+    md_report = generate_robustness_markdown(
+        run_name,
+        threshold,
+        robustness_results,
+        val_gate_detection=val_gate_detection,
+    )
     md_report_path = report_dir / "robustness_summary.md"
     tmp_md = report_dir / f".tmp_{os.getpid()}_{md_report_path.name}"
     with open(tmp_md, "w", encoding="utf-8") as f:

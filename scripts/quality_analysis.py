@@ -74,6 +74,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Datasets to analyze",
     )
     parser.add_argument(
+        "--recompute",
+        action="store_true",
+        help="Ignore cached *_quality.csv files and recompute all quality metrics.",
+    )
+    parser.add_argument(
         "--set",
         nargs="*",
         default=[],
@@ -534,10 +539,21 @@ def main(argv: Optional[list[str]] = None) -> None:
             continue
 
         q_csv = quality_dir / f"{dname}_quality.csv"
-        if q_csv.exists():
+        need_recompute = True
+        if q_csv.exists() and not args.recompute:
             print(f"Loading existing quality CSV: '{q_csv.name}'...")
             df_q = pd.read_csv(q_csv)
-        else:
+            if "noise_sigma" not in df_q.columns:
+                print(
+                    f"  [quality_analysis] '{q_csv.name}' lacks 'noise_sigma' column; "
+                    "recomputing quality metrics..."
+                )
+            else:
+                need_recompute = False
+        elif q_csv.exists() and args.recompute:
+            print(f"  [quality_analysis] --recompute set; ignoring cached '{q_csv.name}'...")
+
+        if need_recompute:
             df_preds = pd.read_csv(pred_csv)
             df_q = compute_dataset_quality_df(df_preds, dname, cfg)
             if not df_q.empty:

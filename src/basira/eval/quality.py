@@ -30,6 +30,29 @@ from scipy.ndimage import binary_fill_holes
 from basira.eval.metrics import compute_auc
 
 
+_IMMERKAER_KERNEL = np.array(
+    [[1.0, -2.0, 1.0], [-2.0, 4.0, -2.0], [1.0, -2.0, 1.0]],
+    dtype=np.float64,
+)
+
+
+def compute_noise_sigma(g_channel: np.ndarray, eval_mask: np.ndarray) -> float:
+    """
+    Estimate additive sensor noise sigma on the green channel inside eval_mask
+    using the MAD of Immerkaer's 3x3 high-pass noise operator.
+
+    Higher for noisy images; not increased by blur.
+    """
+    if not np.any(eval_mask):
+        return 0.0
+    resp = cv2.filter2D(g_channel.astype(np.float64), cv2.CV_64F, _IMMERKAER_KERNEL)
+    vals = resp[eval_mask]
+    med = float(np.median(vals))
+    mad = float(np.median(np.abs(vals - med)))
+    # Scale MAD -> std (1/0.67448975) and normalize by sqrt(sum(k^2)) = 6.0
+    return float((mad / 0.67448975) / 6.0)
+
+
 def compute_image_quality_metrics(
     img_rgb: np.ndarray,
     fill_holes: bool = True,
@@ -70,6 +93,7 @@ def compute_image_quality_metrics(
     if retina_pixel_count == 0:
         return {
             "sharpness": 0.0,
+            "noise_sigma": 0.0,
             "mean_brightness": 0.0,
             "contrast": 0.0,
             "retina_fill_fraction": 0.0,
@@ -84,8 +108,8 @@ def compute_image_quality_metrics(
     # 2. Extract retina pixel RGB values
     retina_pixels_rgb = img_rgb[retina_mask].astype(np.float64)
 
-    # 3. Sharpness: Variance of Laplacian on the green channel
-    # To prevent the artificial outer circular boundary from inflating sharpness,
+    # 3. Sharpness & Noise: Laplacian variance and Immerkaer noise sigma on green channel
+    # To prevent the artificial outer circular boundary from inflating sharpness/noise,
     # erode the retina mask slightly to analyze the interior retinal tissue.
     g_channel = img_rgb[:, :, 1].astype(np.float64)
     erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -94,6 +118,7 @@ def compute_image_quality_metrics(
     eval_mask = inner_mask if np.sum(inner_mask) > 50 else retina_mask
     lap = cv2.Laplacian(g_channel, cv2.CV_64F, ksize=3)
     sharpness = float(np.var(lap[eval_mask]))
+    noise_sigma = compute_noise_sigma(g_channel, eval_mask)
 
     # 4. Mean Brightness (average across R, G, B on retina)
     mean_brightness = float(np.mean(retina_pixels_rgb))
@@ -117,6 +142,7 @@ def compute_image_quality_metrics(
 
     return {
         "sharpness": sharpness,
+        "noise_sigma": noise_sigma,
         "mean_brightness": mean_brightness,
         "contrast": contrast,
         "retina_fill_fraction": fill_fraction,
@@ -148,6 +174,7 @@ class QualityGate:
     def __init__(self, rejection_rates: tuple[float, ...] = (0.05, 0.10, 0.15)) -> None:
         self.rejection_rates = rejection_rates
         self.thresholds: dict[str, float] = {}  # e.g. "reject_5%": score_thresh
+        self.noise_thresholds: dict[str, float] = {}  # e.g. "reject_5%": noise_sigma_thresh
         self.stats: dict[str, float] = {}
         self.is_fitted: bool = False
 
@@ -208,13 +235,32 @@ class QualityGate:
 
         # Determine rejection thresholds for specified rates (e.g. bottom 5%, 10%, 15%)
         self.thresholds = {}
+        self.noise_thresholds = {}
+        has_noise = "noise_sigma" in val_df.columns
+        val_noise = val_df["noise_sigma"].values if has_noise else None
+
         for rate in self.rejection_rates:
             pct = rate * 100.0
             thresh = float(np.percentile(val_q, pct))
             rate_key = f"reject_{int(round(pct))}%"
             self.thresholds[rate_key] = thresh
+            if has_noise and val_noise is not None:
+                # Upper-tail percentile at the same rejection rate on EyePACS VAL only
+                self.noise_thresholds[rate_key] = float(np.percentile(val_noise, 100.0 - pct))
 
         return self
+
+    def _rejection_mask(
+        self,
+        q_scores: np.ndarray,
+        df_metrics: pd.DataFrame,
+        rate_key: str,
+    ) -> np.ndarray:
+        """Compute boolean rejection mask combining composite score and noise threshold."""
+        rejected = q_scores < self.thresholds[rate_key]
+        if rate_key in self.noise_thresholds and "noise_sigma" in df_metrics.columns:
+            rejected = rejected | (df_metrics["noise_sigma"].values > self.noise_thresholds[rate_key])
+        return rejected
 
     def predict(self, df_metrics: pd.DataFrame) -> dict[str, np.ndarray]:
         """
@@ -228,9 +274,8 @@ class QualityGate:
         q_scores = self.compute_composite_score(df_metrics)
         decisions: dict[str, np.ndarray] = {"quality_score": q_scores}
 
-        for rate_key, thresh in self.thresholds.items():
-            # Rejected if quality score is below threshold
-            decisions[f"is_{rate_key}"] = (q_scores < thresh)
+        for rate_key in self.thresholds:
+            decisions[f"is_{rate_key}"] = self._rejection_mask(q_scores, df_metrics, rate_key)
 
         return decisions
 
@@ -290,7 +335,7 @@ class QualityGate:
         }
 
         for rate_key, thresh in self.thresholds.items():
-            is_rejected = (q_scores < thresh)
+            is_rejected = self._rejection_mask(q_scores, df_metrics_with_preds, rate_key)
             is_accepted = ~is_rejected
 
             n_acc = int(np.sum(is_accepted))
@@ -344,6 +389,7 @@ class QualityGate:
         return {
             "rejection_rates": list(self.rejection_rates),
             "thresholds": self.thresholds,
+            "noise_thresholds": self.noise_thresholds,
             "stats": self.stats,
             "is_fitted": self.is_fitted,
         }
@@ -353,6 +399,7 @@ class QualityGate:
         """Instantiate QualityGate from serialized dictionary."""
         gate = cls(rejection_rates=tuple(data.get("rejection_rates", [0.05, 0.10, 0.15])))
         gate.thresholds = data.get("thresholds", {})
+        gate.noise_thresholds = data.get("noise_thresholds", {})
         gate.stats = data.get("stats", {})
         gate.is_fitted = data.get("is_fitted", False)
         return gate
