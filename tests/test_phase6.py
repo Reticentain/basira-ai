@@ -632,3 +632,136 @@ class TestNoiseMetricAndRobustnessReport:
         assert args_default.recompute is False
         args_recomp = parse_args(["--run-name", "r1", "--recompute"])
         assert args_recomp.recompute is True
+
+
+class TestRobustnessResumeMerge:
+    """Tests for resumable partial-result logic in robustness.py."""
+
+    def test_save_and_load_partial_results(self, tmp_path):
+        """save_partial_result writes atomic JSON; load_partial_results merges all."""
+        from scripts.robustness import save_partial_result, load_partial_results
+
+        partial_dir = tmp_path / "robustness_partial"
+
+        ds1 = {
+            "dataset": "eyepacs_test",
+            "n_evaluated": 100,
+            "clean_baseline": {"auc": 0.92},
+            "corruptions": {"gaussian_blur": [{"severity": 1, "auc": 0.90}]},
+        }
+        ds2 = {
+            "dataset": "aptos_deduped",
+            "n_evaluated": 50,
+            "clean_baseline": {"auc": 0.88},
+            "corruptions": {"gaussian_noise": [{"severity": 3, "auc": 0.84}]},
+        }
+
+        save_partial_result(partial_dir, "eyepacs_test", ds1)
+        save_partial_result(partial_dir, "aptos_deduped", ds2)
+
+        assert (partial_dir / "eyepacs_test.json").exists()
+        assert (partial_dir / "aptos_deduped.json").exists()
+
+        merged = load_partial_results(partial_dir)
+        assert set(merged.keys()) == {"eyepacs_test", "aptos_deduped"}
+        assert merged["eyepacs_test"]["clean_baseline"]["auc"] == 0.92
+        assert merged["aptos_deduped"]["n_evaluated"] == 50
+
+    def test_load_partial_results_empty_dir(self, tmp_path):
+        """load_partial_results returns empty dict on missing/empty directory."""
+        from scripts.robustness import load_partial_results
+
+        assert load_partial_results(tmp_path / "nonexistent") == {}
+
+        empty_dir = tmp_path / "empty"
+        empty_dir.mkdir()
+        assert load_partial_results(empty_dir) == {}
+
+    def test_resume_skips_existing_partials(self, tmp_path, capsys):
+        """parse_args --force flag and skip-when-existing behaviour."""
+        from scripts.robustness import parse_args, save_partial_result, load_partial_results
+
+        args_default = parse_args(["--run-name", "r1"])
+        assert args_default.force is False
+
+        args_force = parse_args(["--run-name", "r1", "--force"])
+        assert args_force.force is True
+
+        # Simulate the skip logic from main()
+        partial_dir = tmp_path / "robustness_partial"
+        save_partial_result(partial_dir, "eyepacs_test", {"dummy": True})
+
+        # Without --force: should skip
+        partial_file = partial_dir / "eyepacs_test.json"
+        skipped = partial_file.exists() and not args_default.force
+        assert skipped is True
+
+        # With --force: should NOT skip
+        not_skipped = partial_file.exists() and not args_force.force
+        assert not_skipped is False
+
+    def test_merge_produces_full_report_from_partials(self, tmp_path):
+        """Final JSON/markdown can be built purely from merged partial files."""
+        from scripts.robustness import (
+            save_partial_result,
+            load_partial_results,
+            generate_robustness_markdown,
+        )
+
+        partial_dir = tmp_path / "robustness_partial"
+
+        # Simulate two separate runs saving different datasets
+        ds_a = {
+            "n_evaluated": 100,
+            "clean_baseline": {
+                "auc": 0.9000, "sensitivity": 0.85, "specificity": 0.90,
+                "n_total": 100, "n_valid": 100, "n_nan": 0,
+                "worst_case_auc": 0.9000,
+                "worst_case_sensitivity": 0.85, "worst_case_specificity": 0.90,
+            },
+            "corruptions": {
+                "gaussian_blur": [{
+                    "severity": 5, "auc": 0.8500, "sensitivity": 0.80,
+                    "specificity": 0.85, "n_total": 100, "n_valid": 100,
+                    "n_nan": 0, "worst_case_auc": 0.8500,
+                    "worst_case_sensitivity": 0.80, "worst_case_specificity": 0.85,
+                    "auc_drop": 0.05, "worst_case_auc_drop": 0.05,
+                    "gate_rejection_rate_10pct": 0.30,
+                }],
+            },
+        }
+        ds_b = {
+            "n_evaluated": 80,
+            "clean_baseline": {
+                "auc": 0.8800, "sensitivity": 0.82, "specificity": 0.88,
+                "n_total": 80, "n_valid": 80, "n_nan": 0,
+                "worst_case_auc": 0.8800,
+                "worst_case_sensitivity": 0.82, "worst_case_specificity": 0.88,
+            },
+            "corruptions": {
+                "gaussian_blur": [{
+                    "severity": 5, "auc": 0.8200, "sensitivity": 0.78,
+                    "specificity": 0.83, "n_total": 80, "n_valid": 80,
+                    "n_nan": 0, "worst_case_auc": 0.8200,
+                    "worst_case_sensitivity": 0.78, "worst_case_specificity": 0.83,
+                    "auc_drop": 0.06, "worst_case_auc_drop": 0.06,
+                    "gate_rejection_rate_10pct": 0.35,
+                }],
+            },
+        }
+
+        # Run 1: only dataset A
+        save_partial_result(partial_dir, "eyepacs_test", ds_a)
+        merged_1 = load_partial_results(partial_dir)
+        assert len(merged_1) == 1
+
+        # Run 2: only dataset B (simulating --datasets aptos_deduped)
+        save_partial_result(partial_dir, "aptos_deduped", ds_b)
+        merged_2 = load_partial_results(partial_dir)
+        assert len(merged_2) == 2
+
+        # Final report uses all merged partials
+        md = generate_robustness_markdown("test_run", 0.2785, merged_2)
+        assert "eyepacs_test" in md
+        assert "aptos_deduped" in md
+        assert "Worst-Case Summary" in md

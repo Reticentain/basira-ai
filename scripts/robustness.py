@@ -110,6 +110,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Severity levels (1 to 5)",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Recompute all datasets even if partial results already exist.",
+    )
+    parser.add_argument(
         "--set",
         nargs="*",
         default=[],
@@ -323,6 +328,7 @@ def evaluate_corrupted_dataset(
         dataset_results["corruptions"][c_type] = []
 
         for sev in severities:
+            print(f"  [{dataset_name}] corruption={c_type} severity={sev} ...")
             corr_ds = CorruptedFundusDataset(
                 df_eval, dataset_name, cfg, corruption_type=c_type, severity=sev, seed=seed
             )
@@ -676,6 +682,37 @@ def generate_robustness_markdown(
     return "\n".join(lines) + "\n"
 
 
+def save_partial_result(
+    partial_dir: pathlib.Path,
+    dataset_name: str,
+    dataset_result: dict[str, Any],
+) -> None:
+    """Atomically save a single dataset's robustness result to a partial JSON file."""
+    partial_dir.mkdir(parents=True, exist_ok=True)
+    out_path = partial_dir / f"{dataset_name}.json"
+    tmp_path = partial_dir / f".tmp_{os.getpid()}_{dataset_name}.json"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(dataset_result, f, indent=2)
+    os.replace(tmp_path, out_path)
+
+
+def load_partial_results(
+    partial_dir: pathlib.Path,
+) -> dict[str, dict[str, Any]]:
+    """Load all partial dataset results from the partial directory and merge them."""
+    merged: dict[str, dict[str, Any]] = {}
+    if not partial_dir.is_dir():
+        return merged
+    for p in sorted(partial_dir.glob("*.json")):
+        if p.name.startswith("."):
+            continue
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        dataset_name = p.stem
+        merged[dataset_name] = data
+    return merged
+
+
 def main(argv: Optional[list[str]] = None) -> None:
     args = parse_args(argv)
     cfg = load_config()
@@ -782,10 +819,17 @@ def main(argv: Optional[list[str]] = None) -> None:
     # 4. Instantiate Model
     model, _ = build_and_load_model(ckpt_path, device=device, cfg=cfg)
 
-    # 5. Execute robustness stress testing
-    robustness_results: dict[str, dict[str, Any]] = {}
+    # 5. Execute robustness stress testing (resumable via partial files)
+    partial_dir = report_dir / "robustness_partial"
+    partial_dir.mkdir(parents=True, exist_ok=True)
 
     for dname in args.datasets:
+        # Resume: skip datasets that already have a partial result file
+        partial_file = partial_dir / f"{dname}.json"
+        if partial_file.exists() and not args.force:
+            print(f"Skipping '{dname}', already done (partial exists: {partial_file.name})")
+            continue
+
         pred_csv = report_dir / f"{dname}_predictions.csv"
         if not pred_csv.exists():
             print(f"Predictions CSV '{pred_csv.name}' not found. Skipping '{dname}'.")
@@ -817,13 +861,19 @@ def main(argv: Optional[list[str]] = None) -> None:
             severities=args.severities,
             seed=args.seed,
         )
-        robustness_results[dname] = d_res
+
+        # Atomically save partial result for this dataset
+        save_partial_result(partial_dir, dname, d_res)
+        print(f"  ✓ Saved partial result: {partial_file.name}")
 
         clean_auc = d_res["clean_baseline"]["auc"]
         print(f"  ✓ Clean Baseline AUC: {clean_auc:.4f}")
 
+    # 6. Merge ALL partial results (including from previous runs) into the final report
+    robustness_results = load_partial_results(partial_dir)
+
     if not robustness_results:
-        raise RuntimeError("No datasets were evaluated. Check prediction files.")
+        raise RuntimeError("No datasets were evaluated. Check prediction files and partial results.")
 
     # 6. Save JSON & Markdown Reports
     payload = {
