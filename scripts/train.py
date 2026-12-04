@@ -25,6 +25,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import sys
 import time
 from typing import Any, Optional
@@ -45,7 +46,14 @@ if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 from basira.config import apply_overrides, load_config
-from basira.data.cache import get_current_git_commit
+from basira.data.augmentations import get_aug_flags
+from basira.data.cache import (
+    _STANDARD_TAG_RE,
+    compute_cache_tag,
+    get_current_git_commit,
+    get_explicit_cache_tag,
+    sync_image_cfg_from_cache_tag,
+)
 from basira.data.dataset import CachedFundusDataset
 from basira.data.loaders import read_split_csv
 from basira.data.splits import assert_no_patient_leakage
@@ -273,7 +281,148 @@ def evaluate(
     }
 
 
-def parse_args() -> argparse.Namespace:
+_SOURCE_ALIASES: dict[str, tuple[str, str]] = {
+    "eyepacs_train": ("eyepacs_train", "eyepacs_train.csv"),
+    "eyepacs": ("eyepacs_train", "eyepacs_train.csv"),
+    "aptos_train": ("aptos_train", "aptos_train.csv"),
+    "aptos": ("aptos_train", "aptos_train.csv"),
+}
+
+
+def normalize_training_sources(sources: Optional[list[str]]) -> list[str]:
+    """
+    Validate and normalize --sources training split identifiers.
+    Only training splits ('eyepacs_train', 'aptos_train') are permitted.
+    """
+    if not sources:
+        return ["eyepacs_train"]
+    normalized: list[str] = []
+    for raw in sources:
+        key = str(raw).strip().lower()
+        if key not in _SOURCE_ALIASES:
+            raise ValueError(
+                f"Unsupported training source '{raw}'. "
+                "Allowed training sources: 'eyepacs_train', 'aptos_train'. "
+                "Validation/test splits must never be used for training."
+            )
+        canonical, _ = _SOURCE_ALIASES[key]
+        if canonical not in normalized:
+            normalized.append(canonical)
+    return normalized
+
+
+def load_training_dataframe(
+    sources: list[str],
+    cfg: DictConfig,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Load and concatenate training split CSVs for the requested sources."""
+    norm_sources = normalize_training_sources(sources)
+    dfs: list[pd.DataFrame] = []
+    counts: dict[str, int] = {}
+    for src in norm_sources:
+        _, split_filename = _SOURCE_ALIASES[src]
+        df_s = read_split_csv(find_split_file(split_filename, cfg))
+        if "source" not in df_s.columns:
+            df_s["source"] = "eyepacs_train" if src == "eyepacs_train" else "aptos"
+        counts[src] = len(df_s)
+        dfs.append(df_s)
+    df_train = pd.concat(dfs, ignore_index=True) if len(dfs) > 1 else dfs[0].reset_index(drop=True)
+    return df_train, counts
+
+
+def verify_training_leakage(
+    df_train: pd.DataFrame,
+    df_val: pd.DataFrame,
+    cfg: DictConfig,
+) -> None:
+    """Ensure zero patient overlap with eyepacs_val (and no image overlap with aptos val/test)."""
+    ep_train_mask = df_train["source"].astype(str).str.lower().str.startswith("eyepacs")
+    ep_train_pids = [
+        str(p) for p in df_train.loc[ep_train_mask, "patient_id"].tolist()
+        if p is not None and str(p).strip() not in ("", "nan", "None")
+    ]
+    ep_val_pids = [
+        str(p) for p in df_val["patient_id"].tolist()
+        if p is not None and str(p).strip() not in ("", "nan", "None")
+    ]
+    assert_no_patient_leakage({
+        "train": ep_train_pids,
+        "val": ep_val_pids,
+    })
+
+    apt_train_mask = df_train["source"].astype(str).str.lower().str.startswith("aptos")
+    if bool(apt_train_mask.any()):
+        apt_train_ids = df_train.loc[apt_train_mask, "image_id"].astype(str).tolist()
+        split_groups: dict[str, list[str]] = {"aptos_train": apt_train_ids}
+        for holdout_name in ("aptos_val.csv", "aptos_test.csv"):
+            try:
+                df_h = read_split_csv(find_split_file(holdout_name, cfg))
+                split_groups[holdout_name.replace(".csv", "")] = df_h["image_id"].astype(str).tolist()
+            except FileNotFoundError:
+                pass
+        if len(split_groups) > 1:
+            assert_no_patient_leakage(split_groups)
+
+
+def resolve_run_name(
+    model: str,
+    task: str,
+    seed: int,
+    cfg: DictConfig,
+    sources: list[str],
+    explicit_run_name: Optional[str] = None,
+) -> str:
+    """
+    Resolve the run name, encoding active ablation dimensions when not explicitly
+    overridden by --run-name.
+    """
+    norm_sources = normalize_training_sources(sources)
+    colour_on, robust_on = get_aug_flags(cfg)
+    size = int(cfg.image.size)
+    apply_clahe = bool(cfg.image.apply_clahe)
+    explicit_tag = get_explicit_cache_tag(cfg)
+
+    ablation_tokens: list[str] = []
+    if size != 256:
+        ablation_tokens.append(f"s{size}")
+    if not apply_clahe:
+        ablation_tokens.append("noclahe")
+    if explicit_tag:
+        # Check if explicit tag carries non-standard details beyond s{size} / noclahe
+        clean_tag = re.sub(r"[^A-Za-z0-9_-]+", "_", explicit_tag)
+        m_std = _STANDARD_TAG_RE.match(explicit_tag)
+        if not m_std or ("clip" in clean_tag and "clip2.0_grid8x8" not in clean_tag):
+            ablation_tokens.append(clean_tag)
+    if norm_sources != ["eyepacs_train"]:
+        src_tok = "_".join(s.replace("_train", "") for s in norm_sources)
+        ablation_tokens.append(src_tok)
+    if colour_on:
+        ablation_tokens.append("augcolour")
+    if robust_on:
+        ablation_tokens.append("augrobust")
+
+    if explicit_run_name is not None:
+        if ablation_tokens:
+            missing = [t for t in ablation_tokens if t not in explicit_run_name]
+            if missing:
+                print(
+                    f"[WARNING] Explicit --run-name '{explicit_run_name}' does not include "
+                    f"active ablation token(s) {missing}."
+                )
+        return explicit_run_name
+
+    if "mobilenet" in model.lower():
+        model_short = "mobilenetv3"
+    elif "efficientnet" in model.lower():
+        model_short = "efficientnet_b0" if "b0" in model.lower() else model.lower().replace("/", "_")
+    else:
+        model_short = model.lower().replace("/", "_")
+
+    parts = [model_short, task, *ablation_tokens, f"seed{seed}"]
+    return "_".join(parts)
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Basira AI Baseline Training")
     parser.add_argument("--run-name", type=str, default=None, help="Name for this run / checkpoint dir.")
     parser.add_argument("--task", type=str, choices=["referable", "grade"], default="referable")
@@ -283,68 +432,91 @@ def parse_args() -> argparse.Namespace:
         default="efficientnet_b0",
         help="Model backbone: 'efficientnet_b0', 'mobilenetv3', or timm identifier.",
     )
+    parser.add_argument(
+        "--sources",
+        nargs="+",
+        default=["eyepacs_train"],
+        help="Training data source(s), e.g. --sources eyepacs_train aptos_train (always selects on eyepacs_val).",
+    )
     parser.add_argument("--seed", type=int, default=None, help="Random seed override.")
     parser.add_argument(
         "--set",
         nargs="*",
         default=[],
-        help="Config overrides as key=value pairs (e.g. training.epochs=2).",
+        help="Config overrides as key=value pairs (e.g. training.epochs=2, output.cache_tag=..., train.aug.colour=on).",
     )
     parser.add_argument("--subset", type=int, default=None, help="Train/val subset size for smoke tests.")
     parser.add_argument("--max-batches", type=int, default=None, help="Max batches per epoch for smoke tests.")
     parser.add_argument("--resume", action="store_true", help="Auto-resume from last.pt in run checkpoint dir.")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: Optional[list[str]] = None) -> None:
+    args = parse_args(argv)
     cfg = load_config()
 
-    # Apply CLI key=value overrides to config
+    # Apply CLI key=value overrides to config and sync image cfg if cache_tag was set
     if args.set:
         apply_overrides(cfg, args.set)
+    sync_image_cfg_from_cache_tag(cfg)
 
     # Resolve seed
     seed = args.seed if args.seed is not None else int(cfg.seeds.global_seed)
     seed_everything(seed)
 
-    # Resolve run name
-    model_short = "mobilenetv3" if "mobilenet" in args.model.lower() else "efficientnet_b0"
-    if args.run_name is None:
-        run_name = f"{model_short}_{args.task}_seed{seed}"
-    else:
-        run_name = args.run_name
+    norm_sources = normalize_training_sources(args.sources)
+    colour_on, robust_on = get_aug_flags(cfg)
+    active_cache_tag = compute_cache_tag(cfg)
+
+    # Resolve run name (encoding ablation when --run-name is omitted)
+    run_name = resolve_run_name(
+        model=args.model,
+        task=args.task,
+        seed=seed,
+        cfg=cfg,
+        sources=norm_sources,
+        explicit_run_name=args.run_name,
+    )
 
     ckpt_dir = pathlib.Path(cfg.output.checkpoints) / run_name
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 70)
-    print("BASIRA AI — Training Baseline")
+    print("BASIRA AI — Training Baseline / Ablation")
     print(f"Run name        : {run_name}")
     print(f"Model backbone  : {args.model}")
     print(f"Task            : {args.task}")
+    print(f"Cache tag       : {active_cache_tag}")
+    print(f"Train sources   : {norm_sources}")
+    print(f"Val selection   : eyepacs_val ONLY")
+    print(f"Augmentations   : colour={'on' if colour_on else 'off'}, robust={'on' if robust_on else 'off'}")
     print(f"Random seed     : {seed}")
     print(f"Checkpoint dir  : {ckpt_dir}")
     print(f"Device available: {'CUDA' if torch.cuda.is_available() else 'CPU'}")
     print("=" * 70)
 
-    # 1. Load splits (EyePACS train and EyePACS val)
-    df_train = read_split_csv(find_split_file("eyepacs_train.csv", cfg))
+    # 1. Load splits (requested training sources + eyepacs_val ONLY for model selection)
+    df_train, source_counts = load_training_dataframe(norm_sources, cfg)
     df_val = read_split_csv(find_split_file("eyepacs_val.csv", cfg))
 
-    # Assert no patient leakage between train and val
-    assert_no_patient_leakage({
-        "train": df_train["patient_id"].tolist(),
-        "val": df_val["patient_id"].tolist(),
-    })
+    # Assert no patient/image leakage against validation or holdout splits
+    verify_training_leakage(df_train, df_val, cfg)
 
     if args.subset is not None:
         print(f"Subsetting data for smoke testing: {args.subset} train images...")
-        df_train = df_train.sample(min(args.subset, len(df_train)), random_state=seed).reset_index(drop=True)
+        if len(norm_sources) > 1 and args.subset < len(df_train):
+            per_src_n = max(1, args.subset // len(norm_sources))
+            parts = []
+            for _, grp in df_train.groupby("source", sort=False):
+                parts.append(grp.sample(min(per_src_n, len(grp)), random_state=seed))
+            df_train = pd.concat(parts, ignore_index=True).head(args.subset).reset_index(drop=True)
+        else:
+            df_train = df_train.sample(min(args.subset, len(df_train)), random_state=seed).reset_index(drop=True)
         val_sub = max(10, args.subset // 4)
         df_val = df_val.sample(min(val_sub, len(df_val)), random_state=seed).reset_index(drop=True)
 
-    print(f"Dataset split sizes: Train={len(df_train)}, Val={len(df_val)}")
+    src_summary = ", ".join(f"{k}={v}" for k, v in source_counts.items())
+    print(f"Dataset split sizes: Train={len(df_train)} ({src_summary}), Val(eyepacs_val)={len(df_val)}")
 
     # 2. Build Datasets
     train_dataset = CachedFundusDataset(df_train, cfg=cfg, train=True, task=args.task)
@@ -525,6 +697,16 @@ def main() -> None:
             "cuda_rng": torch.cuda.get_rng_state_all() if (device.type == "cuda" and torch.cuda.is_available()) else None,
         }
 
+        ablation_meta = {
+            "cache_tag": active_cache_tag,
+            "image_size": int(cfg.image.size),
+            "apply_clahe": bool(cfg.image.apply_clahe),
+            "sources": norm_sources,
+            "aug_colour": colour_on,
+            "aug_robust": robust_on,
+            "val_selection_dataset": "eyepacs_val",
+        }
+
         ckpt_state = {
             "epoch": epoch,
             "model_state_dict": model.state_dict(),
@@ -538,6 +720,7 @@ def main() -> None:
             "rng_states": rng_states,
             "config": OmegaConf.to_container(cfg, resolve=True),
             "task": args.task,
+            "ablation": ablation_meta,
         }
 
         # Atomically save last.pt every epoch
@@ -558,6 +741,7 @@ def main() -> None:
                 "best_val_auc": float(best_val_auc),
                 "chosen_val_threshold": float(best_threshold),
                 "epochs_no_improve": epochs_no_improve,
+                "ablation": ablation_meta,
                 "config": OmegaConf.to_container(cfg, resolve=True),
             }
             tmp_info = ckpt_dir / f".tmp_{os.getpid()}_run_info.json"

@@ -36,11 +36,12 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from basira.config import load_config
+from basira.config import apply_overrides, load_config
 from basira.data.cache import (
     cache_dir,
     cache_path,
     compute_cache_tag,
+    get_manifest_path,
     write_manifest,
 )
 from basira.data.loaders import read_split_csv, rebuild_path
@@ -260,14 +261,36 @@ def get_drive_free_space(drive_path: pathlib.Path) -> int:
         return 0
 
 
+def get_drive_cache_dir(cfg: Any) -> pathlib.Path:
+    """Return the Drive cache directory for the active cache tag."""
+    tag = compute_cache_tag(cfg)
+    cache_drive = cfg.output.get("cache_drive", None) if hasattr(cfg.output, "get") else None
+    if cache_drive:
+        return pathlib.Path(cache_drive) / tag
+    return pathlib.Path(cfg.output.drive_root) / "cache" / tag
+
+
+def sync_manifest_to_drive(cfg: Any) -> Optional[pathlib.Path]:
+    """Atomically copy the active tag's manifest.json to its Drive cache directory."""
+    local_manifest = get_manifest_path(cfg)
+    if not local_manifest.exists():
+        return None
+    drive_cache_dir = get_drive_cache_dir(cfg)
+    drive_cache_dir.mkdir(parents=True, exist_ok=True)
+    drive_manifest = drive_cache_dir / "manifest.json"
+    tmp_path = drive_cache_dir / f".tmp_{os.getpid()}_manifest.json"
+    shutil.copyfile(local_manifest, tmp_path)
+    os.replace(tmp_path, drive_manifest)
+    return drive_manifest
+
+
 def try_restore_from_drive(source: str, expected_count: int, cfg: Any) -> bool:
     """
     Attempt to restore source cache from finished Google Drive zip archive.
 
     Returns True if successfully restored, False if rebuild is needed.
     """
-    tag = compute_cache_tag(cfg)
-    drive_cache_dir = pathlib.Path(cfg.output.drive_root) / "cache" / tag
+    drive_cache_dir = get_drive_cache_dir(cfg)
     zip_path = drive_cache_dir / f"{source}.zip"
 
     if not zip_path.exists():
@@ -318,8 +341,7 @@ def zip_source_to_drive(source: str, source_dir: pathlib.Path, cfg: Any) -> None
     Create an uncompressed ZIP archive on Google Drive, verifying >= 2 GB free space margin.
     Atomically overwrites an existing zip file for the same source.
     """
-    tag = compute_cache_tag(cfg)
-    drive_cache_dir = pathlib.Path(cfg.output.drive_root) / "cache" / tag
+    drive_cache_dir = get_drive_cache_dir(cfg)
     drive_cache_dir.mkdir(parents=True, exist_ok=True)
 
     final_zip = drive_cache_dir / f"{source}.zip"
@@ -481,13 +503,24 @@ def build_cache_for_source(
     return written_count, skipped_count, failed_items, total_on_disk
 
 
-def main() -> None:
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build Stage-1 preprocessing cache for Basira AI.")
     parser.add_argument(
         "--only",
         nargs="+",
         choices=SUPPORTED_SOURCES,
         help="Specify one or more sources to build (e.g. --only aptos eyepacs_train). Defaults to all.",
+    )
+    parser.add_argument(
+        "--size",
+        type=int,
+        default=None,
+        help="Output square image size (e.g. 256 or 384). Overrides cfg.image.size.",
+    )
+    parser.add_argument(
+        "--no-clahe",
+        action="store_true",
+        help="Disable CLAHE contrast enhancement in Stage-1 preprocessing (sets image.apply_clahe=False).",
     )
     parser.add_argument(
         "--restore",
@@ -499,9 +532,33 @@ def main() -> None:
         action="store_true",
         help="List work and verify paths without reading/writing cached images.",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--set",
+        nargs="*",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Config overrides as key=value pairs (e.g. image.size=384).",
+    )
+    return parser.parse_args(argv)
 
+
+def build_cache_config(args: argparse.Namespace) -> Any:
+    """Build active configuration for build_cache from defaults, --set, --size, and --no-clahe."""
     cfg = load_config()
+    if getattr(args, "set", None):
+        apply_overrides(cfg, args.set)
+    if getattr(args, "size", None) is not None:
+        if args.size <= 0:
+            raise ValueError(f"--size must be positive, got {args.size}")
+        cfg.image.size = int(args.size)
+    if getattr(args, "no_clahe", False):
+        cfg.image.apply_clahe = False
+    return cfg
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    args = parse_args(argv)
+    cfg = build_cache_config(args)
     tag = compute_cache_tag(cfg)
     c_root = cache_dir(cfg)
 
@@ -509,6 +566,9 @@ def main() -> None:
     print("BASIRA AI — Stage-1 Preprocessing Cache Builder")
     print(f"Cache tag       : {tag}")
     print(f"Cache directory : {c_root}")
+    print(f"Image size      : {int(cfg.image.size)}x{int(cfg.image.size)}")
+    print(f"CLAHE enabled   : {bool(cfg.image.apply_clahe)}")
+    print(f"Drive cache dir : {get_drive_cache_dir(cfg)}")
     print(f"CPU count       : {os.cpu_count()}")
     print("=" * 70)
 
@@ -535,6 +595,13 @@ def main() -> None:
     if not args.dry_run:
         manifest_p = write_manifest(source_counts, cfg=cfg, merge=True)
         print(f"\n✓ Manifest updated at: {manifest_p}")
+        if not total_failures:
+            try:
+                drive_manifest = sync_manifest_to_drive(cfg)
+                if drive_manifest is not None:
+                    print(f"✓ Manifest synced to Drive at: {drive_manifest}")
+            except OSError as exc:
+                print(f"  [WARNING] Could not copy manifest to Drive: {exc}")
 
     print("\n" + "=" * 70)
     if total_failures:

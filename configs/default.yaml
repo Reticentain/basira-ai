@@ -102,6 +102,12 @@ training:
   use_amp: true                 # mixed-precision fp16 on GPU
   accumulation_steps: 1         # increase if GPU OOM
 
+# ── Training Augmentations (ablation flags) ─────────────────────────────────
+train:
+  aug:
+    colour: "off"               # "on" enables stronger ColorJitter + random colour cast
+    robust: "off"               # "on" enables random Gaussian noise, blur, JPEG (p=0.3 each)
+
 # ── Evaluation ────────────────────────────────────────────────────────────────
 evaluation:
   target_specificity: 0.90      # sensitivity reported at this fixed specificity
@@ -127,3 +133,4 @@ output:
   # Stage-1 preprocessing cache (keyed by preprocess tag; rebuilt when tag changes)
   cache_root:  /content/cache
   cache_drive: ${output.drive_root}/cache         # Drive zips of each source
+  cache_tag:   null                               # optional explicit cache tag override

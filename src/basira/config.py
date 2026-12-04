@@ -140,7 +140,7 @@ def apply_overrides(cfg: DictConfig, items: list[str]) -> DictConfig:
                         v_coerced = float(v_clean)
                     except ValueError:
                         v_coerced = v_clean
-            OmegaConf.update(cfg, k_clean, v_coerced)
+            OmegaConf.update(cfg, k_clean, v_coerced, force_add=True)
 
     return cfg
 

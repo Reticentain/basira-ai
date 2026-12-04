@@ -28,6 +28,12 @@ from torchvision import transforms
 from torchvision.transforms import InterpolationMode
 
 from basira.config import load_config
+from basira.data.augmentations import (
+    MaskPreservingColorJitter,
+    RandomColourCast,
+    RandomRobustAugment,
+    get_aug_flags,
+)
 from basira.data.cache import cache_path, validate_cache_manifest
 
 
@@ -128,9 +134,12 @@ class CachedFundusDataset(Dataset):
         # 4. Construct image transformations
         mean = list(self.cfg.image.mean)
         std = list(self.cfg.image.std)
+        colour_on, robust_on = get_aug_flags(self.cfg)
+        self.colour_aug_enabled = bool(self.train and colour_on)
+        self.robust_aug_enabled = bool(self.train and robust_on)
 
         if self.train:
-            self.transform = transforms.Compose([
+            t_list: list[Any] = [
                 transforms.RandomHorizontalFlip(p=0.5),
                 transforms.RandomVerticalFlip(p=0.5),
                 transforms.RandomAffine(
@@ -139,10 +148,27 @@ class CachedFundusDataset(Dataset):
                     interpolation=InterpolationMode.BILINEAR,
                     fill=0,
                 ),
-                transforms.ColorJitter(brightness=0.1, contrast=0.1),
+            ]
+            if colour_on:
+                t_list.append(
+                    MaskPreservingColorJitter(
+                        brightness=0.25, contrast=0.25, saturation=0.25, hue=0.05
+                    )
+                )
+                t_list.append(RandomColourCast(p=0.8))
+            elif robust_on:
+                t_list.append(MaskPreservingColorJitter(brightness=0.1, contrast=0.1))
+            else:
+                t_list.append(transforms.ColorJitter(brightness=0.1, contrast=0.1))
+
+            if robust_on:
+                t_list.append(RandomRobustAugment())
+
+            t_list.extend([
                 transforms.ToTensor(),
                 transforms.Normalize(mean=mean, std=std),
             ])
+            self.transform = transforms.Compose(t_list)
         else:
             self.transform = transforms.Compose([
                 transforms.ToTensor(),

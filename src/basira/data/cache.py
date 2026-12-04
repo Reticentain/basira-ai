@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import subprocess
 from typing import Any, Optional
 
@@ -25,37 +26,85 @@ from omegaconf import DictConfig
 from basira.config import load_config
 from basira.data.preprocess import PREPROCESS_VERSION
 
+_STANDARD_TAG_RE = re.compile(
+    r"^v(?P<ver>\d+)_s(?P<size>\d+)_crop(?P<crop>[01])_clahe(?P<clahe>[01])"
+    r"(?:_clip(?P<clip>[\d.]+)_grid(?P<gx>\d+)x(?P<gy>\d+))?$"
+)
+
+
+def get_explicit_cache_tag(cfg: DictConfig) -> Optional[str]:
+    """Return explicit cache tag override from cfg (cache_tag or output.cache_tag) if set."""
+    top_tag = cfg.get("cache_tag", None) if hasattr(cfg, "get") else None
+    if top_tag is not None and str(top_tag).strip() != "":
+        return str(top_tag).strip()
+    out_cfg = cfg.get("output", None) if hasattr(cfg, "get") else None
+    if out_cfg is not None and hasattr(out_cfg, "get"):
+        out_tag = out_cfg.get("cache_tag", None)
+        if out_tag is not None and str(out_tag).strip() != "":
+            return str(out_tag).strip()
+    return None
+
+
+def sync_image_cfg_from_cache_tag(cfg: DictConfig) -> DictConfig:
+    """
+    If an explicit cache tag override is set on cfg and matches the standard
+    cache tag format, synchronize cfg.image.* fields to match the tag so that
+    manifest validation and downstream metadata stay consistent.
+    """
+    explicit_tag = get_explicit_cache_tag(cfg)
+    if not explicit_tag:
+        return cfg
+
+    m = _STANDARD_TAG_RE.match(explicit_tag)
+    if m:
+        cfg.image.size = int(m.group("size"))
+        cfg.image.apply_border_crop = bool(int(m.group("crop")))
+        cfg.image.apply_clahe = bool(int(m.group("clahe")))
+        if m.group("clip") is not None:
+            cfg.image.clahe_clip_limit = float(m.group("clip"))
+        if m.group("gx") is not None and m.group("gy") is not None:
+            cfg.image.clahe_tile_grid = [int(m.group("gx")), int(m.group("gy"))]
+    return cfg
+
 
 def compute_cache_tag(cfg: Optional[DictConfig] = None) -> str:
     """
-    Generate a deterministic tag from current Stage-1 preprocessing settings.
+    Generate a deterministic tag from current Stage-1 preprocessing settings,
+    or return the explicit cache tag override if configured.
 
-    Components:
-      - PREPROCESS_VERSION (bumped whenever Stage-1 code changes)
+    Components (when CLAHE is enabled):
+      - PREPROCESS_VERSION
       - cfg.image.size
       - cfg.image.apply_border_crop
-      - cfg.image.apply_clahe
+      - cfg.image.apply_clahe (=1)
       - cfg.image.clahe_clip_limit
       - cfg.image.clahe_tile_grid
 
-    Example tag:
+    Example tags:
       v2_s256_crop1_clahe1_clip2.0_grid8x8
+      v2_s384_crop1_clahe1_clip2.0_grid8x8
+      v2_s256_crop1_clahe0
     """
     if cfg is None:
         cfg = load_config()
 
-    grid = cfg.image.clahe_tile_grid
-    grid_str = f"{grid[0]}x{grid[1]}"
+    explicit_tag = get_explicit_cache_tag(cfg)
+    if explicit_tag:
+        return explicit_tag
 
-    tag = (
+    apply_clahe = bool(cfg.image.apply_clahe)
+    base_tag = (
         f"v{PREPROCESS_VERSION}"
         f"_s{cfg.image.size}"
         f"_crop{int(cfg.image.apply_border_crop)}"
-        f"_clahe{int(cfg.image.apply_clahe)}"
-        f"_clip{float(cfg.image.clahe_clip_limit):.1f}"
-        f"_grid{grid_str}"
+        f"_clahe{int(apply_clahe)}"
     )
-    return tag
+    if not apply_clahe:
+        return base_tag
+
+    grid = cfg.image.clahe_tile_grid
+    grid_str = f"{grid[0]}x{grid[1]}"
+    return f"{base_tag}_clip{float(cfg.image.clahe_clip_limit):.1f}_grid{grid_str}"
 
 
 def cache_dir(cfg: Optional[DictConfig] = None) -> pathlib.Path:

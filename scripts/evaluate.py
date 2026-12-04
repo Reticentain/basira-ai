@@ -66,7 +66,7 @@ if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 from basira.config import apply_overrides, load_config
-from basira.data.cache import get_current_git_commit
+from basira.data.cache import get_current_git_commit, sync_image_cfg_from_cache_tag
 from basira.data.dataset import CachedFundusDataset
 from basira.data.loaders import read_split_csv
 from basira.eval.bootstrap import bootstrap_ci
@@ -490,6 +490,7 @@ def build_eval_config(args: argparse.Namespace) -> DictConfig:
     cfg = load_config()
     if args.set:
         apply_overrides(cfg, args.set)
+    sync_image_cfg_from_cache_tag(cfg)
     return cfg
 
 
