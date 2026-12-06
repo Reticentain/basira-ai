@@ -965,3 +965,283 @@ class TestRobustnessFigureAndCleanGateRates:
         assert res["clean_baseline"]["gate_rejection_rate_10pct"] == pytest.approx(0.50)
         # Under severity-5 blur on the exact same 4 images, all 4/4 are rejected = 1.0
         assert res["corruptions"]["gaussian_blur"][0]["gate_rejection_rate_10pct"] == pytest.approx(1.0)
+
+
+class TestGateOnlyModeAndWilsonCI:
+    """Tests for --gate-only mode, 3-tier Wilson CIs, merge logic, and figure CI bands."""
+
+    def test_merge_gate_metrics_preserves_aucs_and_updates_all_tiers(self):
+        from scripts.robustness import merge_gate_metrics_into_partial
+
+        existing_partial = {
+            "dataset": "eyepacs_test",
+            "n_evaluated": 5000,
+            "clean_baseline": {
+                "auc": 0.9412,
+                "sensitivity": 0.8750,
+                "specificity": 0.9010,
+                "n_total": 5000,
+                "n_valid": 5000,
+                "n_nan": 0,
+                "worst_case_auc": 0.9412,
+                "worst_case_sensitivity": 0.8750,
+                "worst_case_specificity": 0.9010,
+                "gate_rejection_rate_10pct": 0.10,
+                "gate_sample_n": 50,
+            },
+            "corruptions": {
+                "gaussian_blur": [
+                    {
+                        "severity": 1,
+                        "auc": 0.9300,
+                        "sensitivity": 0.8600,
+                        "specificity": 0.8950,
+                        "n_total": 5000,
+                        "n_valid": 5000,
+                        "n_nan": 0,
+                        "worst_case_auc": 0.9300,
+                        "worst_case_sensitivity": 0.8600,
+                        "worst_case_specificity": 0.8950,
+                        "auc_drop": 0.0112,
+                        "worst_case_auc_drop": 0.0112,
+                        "gate_rejection_rate_10pct": 0.14,
+                    }
+                ]
+            },
+        }
+
+        gate_updates = {
+            "clean_baseline": {
+                "gate_sample_n": 300,
+                "gate_rejection_rate_5pct": 0.04,
+                "gate_rejection_ci_lower_5pct": 0.023,
+                "gate_rejection_ci_upper_5pct": 0.068,
+                "gate_rejection_rate_10pct": 0.09,
+                "gate_rejection_ci_lower_10pct": 0.062,
+                "gate_rejection_ci_upper_10pct": 0.128,
+                "gate_rejection_rate_15pct": 0.16,
+                "gate_rejection_ci_lower_15pct": 0.123,
+                "gate_rejection_ci_upper_15pct": 0.206,
+            },
+            "corruptions": {
+                "gaussian_blur": [
+                    {
+                        "severity": 1,
+                        "gate_sample_n": 300,
+                        "gate_rejection_rate_5pct": 0.12,
+                        "gate_rejection_ci_lower_5pct": 0.088,
+                        "gate_rejection_ci_upper_5pct": 0.162,
+                        "gate_rejection_rate_10pct": 0.25,
+                        "gate_rejection_ci_lower_10pct": 0.204,
+                        "gate_rejection_ci_upper_10pct": 0.302,
+                        "gate_rejection_rate_15pct": 0.38,
+                        "gate_rejection_ci_lower_15pct": 0.327,
+                        "gate_rejection_ci_upper_15pct": 0.436,
+                    }
+                ]
+            },
+        }
+
+        merged = merge_gate_metrics_into_partial(existing_partial, gate_updates)
+
+        # AUCs, sens, spec strictly untouched
+        assert merged["clean_baseline"]["auc"] == 0.9412
+        assert merged["clean_baseline"]["sensitivity"] == 0.8750
+        assert merged["corruptions"]["gaussian_blur"][0]["auc"] == 0.9300
+        assert merged["corruptions"]["gaussian_blur"][0]["auc_drop"] == 0.0112
+
+        # Gate stats + CIs updated across all 3 tiers
+        assert merged["clean_baseline"]["gate_sample_n"] == 300
+        assert merged["clean_baseline"]["gate_rejection_rate_5pct"] == pytest.approx(0.04)
+        assert merged["clean_baseline"]["gate_rejection_rate_10pct"] == pytest.approx(0.09)
+        assert merged["clean_baseline"]["gate_rejection_rate_15pct"] == pytest.approx(0.16)
+        assert merged["clean_baseline"]["gate_rejection_ci_lower_10pct"] == pytest.approx(0.062)
+        assert merged["clean_baseline"]["gate_rejection_ci_upper_10pct"] == pytest.approx(0.128)
+        assert merged["corruptions"]["gaussian_blur"][0]["gate_sample_n"] == 300
+        assert merged["corruptions"]["gaussian_blur"][0]["gate_rejection_rate_15pct"] == pytest.approx(0.38)
+
+    def test_compute_gate_tier_stats_wilson_ci_bounds(self):
+        from basira.eval.metrics import wilson_score_interval
+        from scripts.robustness import compute_gate_tier_stats
+
+        rng = np.random.default_rng(11)
+        val_df = pd.DataFrame({
+            "sharpness": rng.normal(100.0, 15.0, size=200),
+            "noise_sigma": rng.uniform(0.5, 2.5, size=200),
+            "contrast": rng.normal(40.0, 5.0, size=200),
+            "retina_fill_fraction": rng.uniform(0.60, 0.70, size=200),
+            "mean_brightness": rng.normal(120.0, 10.0, size=200),
+        })
+        gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(val_df)
+
+        eval_qms = pd.DataFrame({
+            "sharpness": rng.normal(95.0, 20.0, size=300),
+            "noise_sigma": rng.uniform(0.5, 3.0, size=300),
+            "contrast": rng.normal(38.0, 6.0, size=300),
+            "retina_fill_fraction": rng.uniform(0.58, 0.70, size=300),
+            "mean_brightness": rng.normal(120.0, 12.0, size=300),
+        }).to_dict(orient="records")
+
+        stats = compute_gate_tier_stats(gate, eval_qms)
+        assert stats["gate_sample_n"] == 300
+        assert stats["gate_rejection_rate_5pct"] <= stats["gate_rejection_rate_10pct"] <= stats["gate_rejection_rate_15pct"]
+
+        for tier in ("5pct", "10pct", "15pct"):
+            r = stats[f"gate_rejection_rate_{tier}"]
+            lo = stats[f"gate_rejection_ci_lower_{tier}"]
+            hi = stats[f"gate_rejection_ci_upper_{tier}"]
+            k = int(round(r * 300))
+            exp_lo, exp_hi = wilson_score_interval(k, 300, confidence=0.95)
+            assert lo == pytest.approx(exp_lo)
+            assert hi == pytest.approx(exp_hi)
+            assert 0.0 <= lo <= r <= hi <= 1.0
+
+    def test_gate_only_end_to_end_main_and_figure_ci(self, tmp_path, monkeypatch):
+        """
+        End-to-end --gate-only run with NO checkpoint/model inference:
+        - Caps sample at 300 when pool > 300, uses all when < 300
+        - Merges 3-tier Wilson CIs + severity-0 clean rates into existing partial
+        - Preserves existing AUC columns
+        - Produces robustness_summary.md with 3 tiers + CIs and figure with CI shading/errorbars
+        """
+        import json
+        import matplotlib.pyplot as plt
+        from types import SimpleNamespace
+        from PIL import Image as PILImage
+        from basira.eval.corruptions import CORRUPTION_TYPES
+        from scripts.robustness import _build_robustness_figure, main as robustness_main, parse_args
+
+        args = parse_args(["--run-name", "r1", "--gate-only"])
+        assert args.gate_only is True
+
+        report_dir = tmp_path / "reports" / "r1"
+        partial_dir = report_dir / "robustness_partial"
+        quality_dir = report_dir / "quality"
+        cache_dir = tmp_path / "cache"
+        partial_dir.mkdir(parents=True)
+        quality_dir.mkdir(parents=True)
+        (cache_dir / "eyepacs_train").mkdir(parents=True)
+        (cache_dir / "aptos").mkdir(parents=True)
+
+        img = create_synthetic_fundus_image(h=64, w=64, radius=24, with_patterns=True)
+        PILImage.fromarray(img).save(cache_dir / "eyepacs_train" / "val0.png")
+        PILImage.fromarray(img).save(cache_dir / "aptos" / "apt0.png")
+
+        # Validation CSV (minimal) & pre-fitted QualityGate with 3 tiers
+        pd.DataFrame([{"image_id": "val0", "source": "eyepacs_val", "grade": 0}]).to_csv(
+            report_dir / "eyepacs_val_predictions.csv", index=False
+        )
+        rng = np.random.default_rng(7)
+        val_df = pd.DataFrame({
+            "sharpness": rng.normal(100.0, 10.0, size=100),
+            "noise_sigma": rng.uniform(0.5, 2.0, size=100),
+            "contrast": rng.normal(40.0, 5.0, size=100),
+            "retina_fill_fraction": rng.uniform(0.60, 0.70, size=100),
+            "mean_brightness": rng.normal(120.0, 10.0, size=100),
+        })
+        gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(val_df)
+        with open(quality_dir / "quality_gate.json", "w", encoding="utf-8") as f:
+            json.dump(gate.to_dict(), f)
+
+        # Predictions CSV with 350 rows for aptos_deduped (triggers 300-image cap)
+        pd.DataFrame([
+            {"image_id": "apt0", "source": "aptos_deduped", "grade": 2 if i % 2 else 0}
+            for i in range(350)
+        ]).to_csv(report_dir / "aptos_deduped_predictions.csv", index=False)
+
+        # Existing partial with distinct AUCs and old 50-sample gate rate (must preserve AUCs!)
+        existing_partial = {
+            "dataset": "aptos_deduped",
+            "n_evaluated": 350,
+            "clean_baseline": {
+                "auc": 0.9555,
+                "sensitivity": 0.8700,
+                "specificity": 0.9100,
+                "n_total": 350,
+                "n_valid": 350,
+                "n_nan": 0,
+                "worst_case_auc": 0.9555,
+                "worst_case_sensitivity": 0.8700,
+                "worst_case_specificity": 0.9100,
+                "gate_rejection_rate_10pct": 0.10,
+                "gate_sample_n": 50,
+            },
+            "corruptions": {
+                c_type: [
+                    {
+                        "severity": 5,
+                        "auc": 0.9111,
+                        "sensitivity": 0.8200,
+                        "specificity": 0.8900,
+                        "n_total": 350,
+                        "n_valid": 350,
+                        "n_nan": 0,
+                        "worst_case_auc": 0.9111,
+                        "worst_case_sensitivity": 0.8200,
+                        "worst_case_specificity": 0.8900,
+                        "auc_drop": 0.0444,
+                        "worst_case_auc_drop": 0.0444,
+                        "gate_rejection_rate_10pct": 0.50,
+                    }
+                ]
+                for c_type in CORRUPTION_TYPES
+            },
+        }
+        with open(partial_dir / "aptos_deduped.json", "w", encoding="utf-8") as f:
+            json.dump(existing_partial, f)
+
+        # Ensure build_and_load_model is NEVER called in --gate-only mode
+        monkeypatch.setattr(
+            "scripts.robustness.build_and_load_model",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Model must not be loaded in --gate-only mode")),
+        )
+        cfg = SimpleNamespace(
+            image=SimpleNamespace(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            output=SimpleNamespace(reports=str(tmp_path / "reports"), checkpoints=str(tmp_path / "missing_ckpt")),
+        )
+        monkeypatch.setattr("scripts.robustness.load_config", lambda: cfg)
+        monkeypatch.setattr(
+            "scripts.robustness.cache_path",
+            lambda src, img_id, _cfg: cache_dir / src / f"{img_id}.png",
+        )
+
+        robustness_main([
+            "--run-name", "r1",
+            "--report-dir", str(report_dir),
+            "--datasets", "aptos_deduped",
+            "--corruptions", *list(CORRUPTION_TYPES),
+            "--severities", "5",
+            "--gate-only",
+        ])
+
+        with open(report_dir / "robustness_results.json", "r", encoding="utf-8") as f:
+            res_payload = json.load(f)
+        apt = res_payload["results"]["aptos_deduped"]
+
+        # AUCs preserved
+        assert apt["clean_baseline"]["auc"] == pytest.approx(0.9555)
+        assert apt["corruptions"]["gaussian_noise"][0]["auc"] == pytest.approx(0.9111)
+
+        # Sample size capped at 300 and all 3 tiers + Wilson CIs present on clean & corruption cells
+        assert apt["clean_baseline"]["gate_sample_n"] == 300
+        for tier in ("5pct", "10pct", "15pct"):
+            assert f"gate_rejection_rate_{tier}" in apt["clean_baseline"]
+            assert f"gate_rejection_ci_lower_{tier}" in apt["clean_baseline"]
+            assert f"gate_rejection_ci_upper_{tier}" in apt["clean_baseline"]
+            assert f"gate_rejection_rate_{tier}" in apt["corruptions"]["gaussian_blur"][0]
+            assert f"gate_rejection_ci_lower_{tier}" in apt["corruptions"]["gaussian_blur"][0]
+
+        md = (report_dir / "robustness_summary.md").read_text(encoding="utf-8")
+        assert "Gate 5% (95% CI)" in md
+        assert "Gate 10% (95% CI)" in md
+        assert "Gate 15% (95% CI)" in md
+        assert "Clean Baseline Quality Gate Rejection Rates (Severity 0)" in md
+
+        # Verify figure renders CI shading / error bars on gate panels
+        fig = _build_robustness_figure(res_payload["results"])
+        try:
+            ax_gate_0 = fig.axes[1]
+            assert len(ax_gate_0.collections) >= 1  # shaded CI band
+            assert len(ax_gate_0.containers) >= 1   # errorbar container
+        finally:
+            plt.close(fig)

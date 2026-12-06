@@ -69,8 +69,14 @@ from basira.eval.inference import (
     build_and_load_model,
     load_eval_checkpoint,
 )
-from basira.eval.metrics import compute_auc
+from basira.eval.metrics import compute_auc, wilson_score_interval
 from basira.eval.quality import QualityGate, compute_image_quality_metrics
+
+GATE_TIERS: tuple[tuple[str, str], ...] = (
+    ("5pct", "is_reject_5%"),
+    ("10pct", "is_reject_10%"),
+    ("15pct", "is_reject_15%"),
+)
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -113,6 +119,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--force",
         action="store_true",
         help="Recompute all datasets even if partial results already exist.",
+    )
+    parser.add_argument(
+        "--gate-only",
+        action="store_true",
+        help="Recompute ONLY Quality Gate rejection rates (300 images/dataset, all 3 tiers + Wilson 95% CIs) without model inference, and merge into existing partial results.",
+    )
+    parser.add_argument(
+        "--gate-sample-size",
+        type=int,
+        default=None,
+        help="Number of images per dataset for Quality Gate evaluation (default: 300 with --gate-only, 50 otherwise).",
     )
     parser.add_argument(
         "--set",
@@ -286,6 +303,174 @@ def compute_robustness_cell_metrics(
     }
 
 
+def sample_gate_images(
+    df_eval: pd.DataFrame,
+    dataset_name: str,
+    cfg: Any,
+    sample_size: int,
+    seed: int = 42,
+) -> list[tuple[int, np.ndarray]]:
+    """
+    Deterministically sample up to `sample_size` images from `df_eval` (or all if fewer)
+    and load their cached RGB arrays once so severity 0 and every corruption cell
+    are evaluated on the exact same image set.
+    """
+    n_total = len(df_eval)
+    if n_total == 0 or sample_size <= 0:
+        return []
+    n_sample = min(int(sample_size), n_total)
+    if n_sample < n_total:
+        rng = np.random.default_rng(seed)
+        indices = sorted(int(i) for i in rng.choice(n_total, size=n_sample, replace=False))
+    else:
+        indices = list(range(n_total))
+
+    items: list[tuple[int, np.ndarray]] = []
+    for idx in indices:
+        row_s = df_eval.iloc[idx]
+        img_id_s = str(row_s["image_id"]).strip()
+        c_src_s = resolve_cache_source(str(row_s.get("source", dataset_name)))
+        c_path_s = cache_path(c_src_s, img_id_s, cfg)
+        if c_path_s.exists():
+            with Image.open(c_path_s) as pimg:
+                items.append((idx, np.array(pimg.convert("RGB"))))
+    return items
+
+
+def compute_gate_tier_stats(
+    gate: Optional[QualityGate],
+    qms: list[dict[str, float]],
+) -> dict[str, Any]:
+    """
+    Compute Quality Gate rejection rates and Wilson 95% CIs across all 3 tiers (5%, 10%, 15%).
+    """
+    n_sample = len(qms)
+    out: dict[str, Any] = {"gate_sample_n": n_sample}
+
+    if gate is None or not gate.is_fitted:
+        for tier_suffix, _ in GATE_TIERS:
+            out[f"gate_rejection_rate_{tier_suffix}"] = float("nan")
+            out[f"gate_rejection_ci_lower_{tier_suffix}"] = float("nan")
+            out[f"gate_rejection_ci_upper_{tier_suffix}"] = float("nan")
+        return out
+
+    if n_sample == 0:
+        for tier_suffix, _ in GATE_TIERS:
+            out[f"gate_rejection_rate_{tier_suffix}"] = 0.0
+            out[f"gate_rejection_ci_lower_{tier_suffix}"] = float("nan")
+            out[f"gate_rejection_ci_upper_{tier_suffix}"] = float("nan")
+        return out
+
+    dec = gate.predict(pd.DataFrame(qms))
+    for tier_suffix, dec_key in GATE_TIERS:
+        if dec_key in dec:
+            rej_arr = np.asarray(dec[dec_key], dtype=bool)
+            k_rej = int(np.sum(rej_arr))
+            rate = float(k_rej / n_sample)
+            ci_lo, ci_hi = wilson_score_interval(k_rej, n_sample, confidence=0.95)
+        else:
+            rate = float("nan")
+            ci_lo = float("nan")
+            ci_hi = float("nan")
+        out[f"gate_rejection_rate_{tier_suffix}"] = rate
+        out[f"gate_rejection_ci_lower_{tier_suffix}"] = ci_lo
+        out[f"gate_rejection_ci_upper_{tier_suffix}"] = ci_hi
+    return out
+
+
+def merge_gate_metrics_into_partial(
+    existing_partial: dict[str, Any],
+    gate_updates: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Merge recomputed Quality Gate metrics (clean + per-(corruption, severity)) into an
+    existing partial dataset result without touching AUC, sensitivity, specificity, or NaN fields.
+    """
+    import copy
+
+    merged = copy.deepcopy(existing_partial)
+
+    gate_keys = ["gate_sample_n"]
+    for tier_suffix, _ in GATE_TIERS:
+        gate_keys.extend([
+            f"gate_rejection_rate_{tier_suffix}",
+            f"gate_rejection_ci_lower_{tier_suffix}",
+            f"gate_rejection_ci_upper_{tier_suffix}",
+        ])
+
+    # 1. Clean baseline (severity 0)
+    clean_upd = gate_updates.get("clean_baseline", {})
+    clean_dst = merged.setdefault("clean_baseline", {})
+    for k in gate_keys:
+        if k in clean_upd:
+            clean_dst[k] = clean_upd[k]
+
+    # 2. Corruption cells
+    upd_corrs = gate_updates.get("corruptions", {})
+    dst_corrs = merged.setdefault("corruptions", {})
+    for c_type, upd_records in upd_corrs.items():
+        if c_type not in dst_corrs or not isinstance(dst_corrs[c_type], list):
+            continue
+        by_sev = {int(r["severity"]): r for r in upd_records if "severity" in r}
+        for rec in dst_corrs[c_type]:
+            sev = int(rec.get("severity", -1))
+            if sev in by_sev:
+                upd_rec = by_sev[sev]
+                for k in gate_keys:
+                    if k in upd_rec:
+                        rec[k] = upd_rec[k]
+
+    return merged
+
+
+def recompute_dataset_gate_only(
+    existing_partial: dict[str, Any],
+    df_eval: pd.DataFrame,
+    dataset_name: str,
+    gate: QualityGate,
+    cfg: Any,
+    corruptions: list[str],
+    severities: list[int],
+    seed: int = 42,
+    gate_sample_size: int = 300,
+) -> dict[str, Any]:
+    """
+    Recompute ONLY Quality Gate rejection rates (severity 0 + all corruption/severity cells)
+    for all 3 tiers with Wilson 95% CIs on `gate_sample_size` images and merge into `existing_partial`.
+    """
+    gate_sample_items = sample_gate_images(
+        df_eval=df_eval,
+        dataset_name=dataset_name,
+        cfg=cfg,
+        sample_size=gate_sample_size,
+        seed=seed,
+    )
+
+    clean_qms = [compute_image_quality_metrics(raw_arr) for _, raw_arr in gate_sample_items]
+    clean_gate_stats = compute_gate_tier_stats(gate, clean_qms)
+
+    gate_updates: dict[str, Any] = {
+        "clean_baseline": clean_gate_stats,
+        "corruptions": {},
+    }
+
+    for c_type in corruptions:
+        c_records: list[dict[str, Any]] = []
+        for sev in severities:
+            print(f"  [gate-only | {dataset_name}] corruption={c_type} severity={sev} (n={len(gate_sample_items)}) ...")
+            c_qms = [
+                compute_image_quality_metrics(
+                    apply_corruption(raw_arr, c_type, sev, seed=seed + idx * 100 + sev)
+                )
+                for idx, raw_arr in gate_sample_items
+            ]
+            cell_stats = compute_gate_tier_stats(gate, c_qms)
+            c_records.append({"severity": sev, **cell_stats})
+        gate_updates["corruptions"][c_type] = c_records
+
+    return merge_gate_metrics_into_partial(existing_partial, gate_updates)
+
+
 def evaluate_corrupted_dataset(
     model: nn.Module,
     df_eval: pd.DataFrame,
@@ -299,6 +484,7 @@ def evaluate_corrupted_dataset(
     severities: list[int],
     seed: int = 42,
     batch_size: int = 64,
+    gate_sample_size: int = 50,
 ) -> dict[str, Any]:
     """
     Evaluate a dataset across clean baseline and all corruptions and severities.
@@ -325,26 +511,20 @@ def evaluate_corrupted_dataset(
     # Measure clean (severity 0) Quality Gate rejection rate on the exact same sample
     # used across this dataset's corruption cells.
     gate_sample_items: list[tuple[int, np.ndarray]] = []
-    clean_rej_rate_10 = float("nan")
     if gate is not None and gate.is_fitted:
-        sample_n = min(50, len(df_eval))
-        for s_i in range(sample_n):
-            row_s = df_eval.iloc[s_i]
-            img_id_s = str(row_s["image_id"]).strip()
-            c_src_s = resolve_cache_source(str(row_s.get("source", dataset_name)))
-            c_path_s = cache_path(c_src_s, img_id_s, cfg)
-            if c_path_s.exists():
-                with Image.open(c_path_s) as pimg:
-                    gate_sample_items.append((s_i, np.array(pimg.convert("RGB"))))
-        if gate_sample_items:
-            clean_qms = [compute_image_quality_metrics(raw_arr) for _, raw_arr in gate_sample_items]
-            clean_dec = gate.predict(pd.DataFrame(clean_qms))
-            clean_rej_rate_10 = float(np.mean(clean_dec.get("is_reject_10%", [False])))
-        else:
-            clean_rej_rate_10 = 0.0
+        gate_sample_items = sample_gate_images(
+            df_eval=df_eval,
+            dataset_name=dataset_name,
+            cfg=cfg,
+            sample_size=gate_sample_size,
+            seed=seed,
+        )
+        clean_qms = [compute_image_quality_metrics(raw_arr) for _, raw_arr in gate_sample_items]
+        clean_gate_stats = compute_gate_tier_stats(gate, clean_qms)
+    else:
+        clean_gate_stats = compute_gate_tier_stats(None, [])
 
-    clean_metrics["gate_rejection_rate_10pct"] = clean_rej_rate_10
-    clean_metrics["gate_sample_n"] = len(gate_sample_items)
+    clean_metrics.update(clean_gate_stats)
     dataset_results["clean_baseline"] = clean_metrics
 
     # 2. Corruptions Evaluation
@@ -372,26 +552,23 @@ def evaluate_corrupted_dataset(
                 )
 
             # Quality Gate Rejection Rate check on the same sample used for severity 0
-            rej_rate_10 = float("nan")
             if gate is not None and gate.is_fitted:
-                if gate_sample_items:
-                    c_qms = []
-                    for s_i, raw_arr in gate_sample_items:
-                        c_arr = apply_corruption(
-                            raw_arr, c_type, sev, seed=seed + s_i * 100 + sev
-                        )
-                        c_qms.append(compute_image_quality_metrics(c_arr))
-                    dec = gate.predict(pd.DataFrame(c_qms))
-                    rej_rate_10 = float(np.mean(dec.get("is_reject_10%", [False])))
-                else:
-                    rej_rate_10 = 0.0
+                c_qms = [
+                    compute_image_quality_metrics(
+                        apply_corruption(raw_arr, c_type, sev, seed=seed + s_i * 100 + sev)
+                    )
+                    for s_i, raw_arr in gate_sample_items
+                ]
+                cell_gate_stats = compute_gate_tier_stats(gate, c_qms)
+            else:
+                cell_gate_stats = compute_gate_tier_stats(None, [])
 
             sev_record = {
                 "severity": sev,
                 **cell_metrics,
                 "auc_drop": float(clean_auc - auc_sev),
                 "worst_case_auc_drop": float(clean_worst_auc - worst_auc_sev),
-                "gate_rejection_rate_10pct": rej_rate_10,
+                **cell_gate_stats,
             }
             dataset_results["corruptions"][c_type].append(sev_record)
 
@@ -438,10 +615,42 @@ def _build_robustness_figure(
 
             sevs = [0] + [item["severity"] for item in corr_data]
             aucs = [clean_auc] + [item["auc"] for item in corr_data]
-            gates = [clean_gate] + [item["gate_rejection_rate_10pct"] for item in corr_data]
+            gates = [clean_gate] + [item.get("gate_rejection_rate_10pct", float("nan")) for item in corr_data]
+            ci_los = [clean_base.get("gate_rejection_ci_lower_10pct", float("nan"))] + [
+                item.get("gate_rejection_ci_lower_10pct", float("nan")) for item in corr_data
+            ]
+            ci_his = [clean_base.get("gate_rejection_ci_upper_10pct", float("nan"))] + [
+                item.get("gate_rejection_ci_upper_10pct", float("nan")) for item in corr_data
+            ]
+
+            gates_pct = np.array(gates, dtype=float) * 100.0
+            lo_pct = np.array(ci_los, dtype=float) * 100.0
+            hi_pct = np.array(ci_his, dtype=float) * 100.0
+            sevs_arr = np.asarray(sevs, dtype=float)
 
             (line_auc,) = ax_auc.plot(sevs, aucs, "o-", color=color, lw=2, label=dname)
-            ax_gate.plot(sevs, np.array(gates, dtype=float) * 100.0, "s--", color=color, lw=1.8, label=dname)
+            ax_gate.plot(sevs, gates_pct, "s--", color=color, lw=1.8, label=dname)
+            valid_ci = np.isfinite(gates_pct) & np.isfinite(lo_pct) & np.isfinite(hi_pct)
+            if np.any(valid_ci):
+                ax_gate.fill_between(
+                    sevs_arr[valid_ci],
+                    lo_pct[valid_ci],
+                    hi_pct[valid_ci],
+                    color=color,
+                    alpha=0.14,
+                )
+                yerr_lo = np.maximum(0.0, gates_pct[valid_ci] - lo_pct[valid_ci])
+                yerr_hi = np.maximum(0.0, hi_pct[valid_ci] - gates_pct[valid_ci])
+                ax_gate.errorbar(
+                    sevs_arr[valid_ci],
+                    gates_pct[valid_ci],
+                    yerr=[yerr_lo, yerr_hi],
+                    fmt="none",
+                    ecolor=color,
+                    elinewidth=1.0,
+                    capsize=2.5,
+                    alpha=0.65,
+                )
             if dname not in legend_handles:
                 legend_handles[dname] = line_auc
 
@@ -453,7 +662,7 @@ def _build_robustness_figure(
 
         ax_gate.set_title(f"{c_title} — Quality Gate Rejection Rate (%)", fontweight="bold", fontsize=10)
         ax_gate.set_xlabel("Severity Level (0 = Clean, 1-5)", fontsize=9)
-        ax_gate.set_ylabel("Rejection Rate (%)", fontsize=9)
+        ax_gate.set_ylabel("Rejection Rate (%) [10% Tier, 95% CI]", fontsize=8.5)
         ax_gate.set_ylim([-5, 105])
         ax_gate.grid(True, linestyle=":", alpha=0.6)
 
@@ -530,15 +739,14 @@ def evaluate_gate_on_val_sample(
         return val_detection
 
     # Clean baseline on val sample
-    clean_metrics = pd.DataFrame([compute_image_quality_metrics(im) for im in raw_images])
-    clean_dec = gate.predict(clean_metrics)
-    clean_rej_rate = float(np.mean(clean_dec.get("is_reject_10%", [False])))
+    clean_metrics = [compute_image_quality_metrics(im) for im in raw_images]
+    clean_gate_stats = compute_gate_tier_stats(gate, clean_metrics)
     val_detection["_clean_baseline"] = [
         {
             "severity": 0,
             "parameter": "clean",
             "n_sample": len(raw_images),
-            "gate_rejection_rate_10pct": clean_rej_rate,
+            **clean_gate_stats,
         }
     ]
 
@@ -549,19 +757,39 @@ def evaluate_gate_on_val_sample(
             for i_im, im in enumerate(raw_images):
                 c_im = apply_corruption(im, c_type, sev, seed=seed + i_im * 100 + sev)
                 qms.append(compute_image_quality_metrics(c_im))
-            dec = gate.predict(pd.DataFrame(qms))
-            rej_rate = float(np.mean(dec.get("is_reject_10%", [False])))
+            cell_stats = compute_gate_tier_stats(gate, qms)
             param_desc = CORRUPTION_SEVERITY_PARAMS.get(c_type, {}).get(sev, f"sev={sev}")
             val_detection[c_type].append(
                 {
                     "severity": sev,
                     "parameter": param_desc,
                     "n_sample": len(raw_images),
-                    "gate_rejection_rate_10pct": rej_rate,
+                    **cell_stats,
                 }
             )
 
     return val_detection
+
+
+def _fmt_rate_ci(rate: Any, lo: Any, hi: Any) -> str:
+    """Format a rejection rate in percent alongside its 95% Wilson CI if finite."""
+    if rate is None or np.isnan(rate):
+        return "N/A"
+    r_pct = float(rate) * 100.0
+    if lo is not None and hi is not None and not np.isnan(lo) and not np.isnan(hi):
+        return f"{r_pct:.1f}% ({float(lo) * 100.0:.1f}–{float(hi) * 100.0:.1f}%)"
+    return f"{r_pct:.1f}%"
+
+
+def _fmt_tier_cells(rec: dict[str, Any]) -> list[str]:
+    """Return formatted cells for the 5%, 10%, and 15% gate rejection tiers with 95% CIs."""
+    cells: list[str] = []
+    for tier_suffix, _ in GATE_TIERS:
+        r = rec.get(f"gate_rejection_rate_{tier_suffix}", float("nan"))
+        lo = rec.get(f"gate_rejection_ci_lower_{tier_suffix}", float("nan"))
+        hi = rec.get(f"gate_rejection_ci_upper_{tier_suffix}", float("nan"))
+        cells.append(_fmt_rate_ci(r, lo, hi))
+    return cells
 
 
 def generate_robustness_markdown(
@@ -584,8 +812,8 @@ def generate_robustness_markdown(
         "",
         "## 1. Clean Baselines vs. Severe Corruptions (Severity Level 5)",
         "",
-        "| Dataset | Corruption Type | Clean AUC | Corrupted AUC (Sev 5) | Worst-Case AUC (Sev 5) | NaN Count | AUC Delta | Sens @ frozen thresh | Spec @ frozen thresh | Gate Rejection Rate (%) |",
-        "|:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
+        "| Dataset | Corruption Type | Clean AUC | Corrupted AUC (Sev 5) | Worst-Case AUC (Sev 5) | NaN Count | AUC Delta | Sens @ frozen thresh | Spec @ frozen thresh | Gate 5% (95% CI) | Gate 10% (95% CI) | Gate 15% (95% CI) |",
+        "|:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
     ]
 
     nan_cells: list[tuple[str, str, int, int, int, float, float]] = []
@@ -610,13 +838,14 @@ def generate_robustness_markdown(
                     )
             r5 = records[-1]  # severity 5
             c_name = c_type.replace("_", " ").title()
-            rej_str = f"{r5['gate_rejection_rate_10pct'] * 100:.1f}%" if not np.isnan(r5["gate_rejection_rate_10pct"]) else "N/A"
+            t5_str, t10_str, t15_str = _fmt_tier_cells(r5)
             worst_auc_val = r5.get("worst_case_auc", r5["auc"])
             nan_cnt = r5.get("n_nan", 0)
             delta_auc = r5["auc"] - clean_auc
             lines.append(
                 f"| `{dname}` | {c_name} | `{clean_auc:.4f}` | `{r5['auc']:.4f}` | `{worst_auc_val:.4f}` | "
-                f"`{nan_cnt}` | **`{delta_auc:+.4f}`** | `{r5['sensitivity']:.4f}` | `{r5['specificity']:.4f}` | **`{rej_str}`** |"
+                f"`{nan_cnt}` | **`{delta_auc:+.4f}`** | `{r5['sensitivity']:.4f}` | `{r5['specificity']:.4f}` | "
+                f"`{t5_str}` | **`{t10_str}`** | `{t15_str}` |"
             )
 
     if nan_cells:
@@ -632,22 +861,21 @@ def generate_robustness_markdown(
                 f"| `{dname}` | {c_type} | {sev} | {n_nan} / {n_tot} | `{v_auc:.4f}` | `{w_auc:.4f}` |"
             )
 
-    # Small table of measured clean (severity 0) Quality Gate rejection rates per dataset
+    # Small table of measured clean (severity 0) Quality Gate rejection rates per dataset (all 3 tiers + Wilson 95% CIs)
     lines.extend([
         "",
         "## 1c. Clean Baseline Quality Gate Rejection Rates (Severity 0)",
         "",
-        "| Dataset | Clean Gate Rejection Rate (%) | Sample N | Clean AUC |",
-        "|:---|:---:|:---:|:---:|",
+        "| Dataset | Sample N | Clean AUC | Gate 5% (95% CI) | Gate 10% (95% CI) | Gate 15% (95% CI) |",
+        "|:---|:---:|:---:|:---:|:---:|:---:|",
     ])
     for dname, d_res in robustness_results.items():
         clean_base = d_res.get("clean_baseline", {})
         clean_auc_v = clean_base.get("auc", float("nan"))
-        clean_rej = clean_base.get("gate_rejection_rate_10pct", float("nan"))
         clean_sample_n = clean_base.get("gate_sample_n", "—")
-        clean_rej_str = f"{clean_rej * 100:.1f}%" if not np.isnan(clean_rej) else "N/A"
+        c5_str, c10_str, c15_str = _fmt_tier_cells(clean_base)
         lines.append(
-            f"| `{dname}` | `{clean_rej_str}` | {clean_sample_n} | `{clean_auc_v:.4f}` |"
+            f"| `{dname}` | {clean_sample_n} | `{clean_auc_v:.4f}` | `{c5_str}` | `{c10_str}` | `{c15_str}` |"
         )
 
     # Section 2: Exact severity parameters
@@ -672,20 +900,22 @@ def generate_robustness_markdown(
             "",
             "## 3. Quality Gate Detection Rate on `eyepacs_val` Sample",
             "",
-            "| Corruption | Severity | Parameter | Sample N | Gate Rejection Rate (%) |",
-            "|:---|:---:|:---|:---:|:---:|",
+            "| Corruption | Severity | Parameter | Sample N | Gate 5% (95% CI) | Gate 10% (95% CI) | Gate 15% (95% CI) |",
+            "|:---|:---:|:---|:---:|:---:|:---:|:---:|",
         ])
         clean_val = val_gate_detection.get("_clean_baseline", [])
         for rec in clean_val:
+            v5, v10, v15 = _fmt_tier_cells(rec)
             lines.append(
-                f"| `clean_baseline` | {rec['severity']} | {rec['parameter']} | {rec['n_sample']} | `{rec['gate_rejection_rate_10pct'] * 100:.1f}%` |"
+                f"| `clean_baseline` | {rec['severity']} | {rec['parameter']} | {rec['n_sample']} | `{v5}` | `{v10}` | `{v15}` |"
             )
         for c_type, recs in val_gate_detection.items():
             if c_type == "_clean_baseline":
                 continue
             for rec in recs:
+                v5, v10, v15 = _fmt_tier_cells(rec)
                 lines.append(
-                    f"| `{c_type}` | {rec['severity']} | {rec['parameter']} | {rec['n_sample']} | `{rec['gate_rejection_rate_10pct'] * 100:.1f}%` |"
+                    f"| `{c_type}` | {rec['severity']} | {rec['parameter']} | {rec['n_sample']} | `{v5}` | `{v10}` | `{v15}` |"
                 )
 
     # Section 4: Full Severity Table (Sev 1-5) per corruption, per dataset
@@ -695,8 +925,8 @@ def generate_robustness_markdown(
         "",
         "## 4. Per-Severity Results Across Datasets (Severity 1–5)",
         "",
-        "| Dataset | Corruption | Severity | Parameter | AUC | Worst-Case AUC | AUC Delta | Sens @ frozen thresh | Spec @ frozen thresh | NaN Count | Gate Rejection Rate (%) |",
-        "|:---|:---|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
+        "| Dataset | Corruption | Severity | Parameter | AUC | Worst-Case AUC | AUC Delta | Sens @ frozen thresh | Spec @ frozen thresh | NaN Count | Gate 5% (95% CI) | Gate 10% (95% CI) | Gate 15% (95% CI) |",
+        "|:---|:---|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
     ])
     for dname, d_res in robustness_results.items():
         clean_auc = d_res["clean_baseline"]["auc"]
@@ -707,14 +937,11 @@ def generate_robustness_markdown(
                 delta_auc = rec["auc"] - clean_auc
                 w_auc = rec.get("worst_case_auc", rec["auc"])
                 n_nan = rec.get("n_nan", 0)
-                rej_str = (
-                    f"{rec['gate_rejection_rate_10pct'] * 100:.1f}%"
-                    if not np.isnan(rec["gate_rejection_rate_10pct"])
-                    else "N/A"
-                )
+                t5_str, t10_str, t15_str = _fmt_tier_cells(rec)
                 lines.append(
                     f"| `{dname}` | `{c_type}` | {sev} | {param_str} | `{rec['auc']:.4f}` | `{w_auc:.4f}` | "
-                    f"`{delta_auc:+.4f}` | `{rec['sensitivity']:.4f}` | `{rec['specificity']:.4f}` | `{n_nan}` | `{rej_str}` |"
+                    f"`{delta_auc:+.4f}` | `{rec['sensitivity']:.4f}` | `{rec['specificity']:.4f}` | `{n_nan}` | "
+                    f"`{t5_str}` | `{t10_str}` | `{t15_str}` |"
                 )
 
     # Section 5: Data-driven Worst-Case Summary
@@ -793,23 +1020,29 @@ def main(argv: Optional[list[str]] = None) -> None:
         apply_overrides(cfg, args.set)
 
     run_name = args.run_name.strip()
-    device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
+    gate_sample_size = (
+        int(args.gate_sample_size)
+        if args.gate_sample_size is not None
+        else (300 if args.gate_only else 50)
+    )
     report_dir = pathlib.Path(args.report_dir) if args.report_dir else pathlib.Path(cfg.output.reports) / run_name
     figures_dir = pathlib.Path(args.figures_dir) if args.figures_dir else report_dir / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
+    results_json_path = report_dir / "robustness_results.json"
 
-    # 1. Checkpoint discovery
-    candidates = [
-        pathlib.Path(cfg.output.checkpoints) / run_name / args.ckpt,
-        _REPO_ROOT / "checkpoints" / run_name / args.ckpt,
-    ]
-    ckpt_path = None
-    for c in candidates:
-        if c.exists():
-            ckpt_path = c
-            break
-    if ckpt_path is None:
-        raise FileNotFoundError(f"Checkpoint '{args.ckpt}' not found for run '{run_name}'.")
+    # 1. Checkpoint discovery (NOT needed in --gate-only mode)
+    ckpt_path: Optional[pathlib.Path] = None
+    if not args.gate_only:
+        candidates = [
+            pathlib.Path(cfg.output.checkpoints) / run_name / args.ckpt,
+            _REPO_ROOT / "checkpoints" / run_name / args.ckpt,
+        ]
+        for c in candidates:
+            if c.exists():
+                ckpt_path = c
+                break
+        if ckpt_path is None:
+            raise FileNotFoundError(f"Checkpoint '{args.ckpt}' not found for run '{run_name}'.")
 
     # 2. Frozen calibration parameters & operating threshold
     calib_file = report_dir / "calibration.json"
@@ -824,6 +1057,13 @@ def main(argv: Optional[list[str]] = None) -> None:
         scaler.is_fitted = True
     else:
         threshold = 0.2785
+        if args.gate_only and results_json_path.exists():
+            try:
+                with open(results_json_path, "r", encoding="utf-8") as f:
+                    prev_payload = json.load(f)
+                threshold = float(prev_payload.get("operating_threshold", threshold))
+            except Exception:
+                pass
         scaler = PlattScaler(slope=1.0, intercept=0.0)
         scaler.is_fitted = True
 
@@ -857,13 +1097,27 @@ def main(argv: Optional[list[str]] = None) -> None:
             if val_metrics_rows:
                 gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(pd.DataFrame(val_metrics_rows))
 
+    if args.gate_only and (gate is None or not gate.is_fitted):
+        raise RuntimeError(
+            "QualityGate could not be loaded or fitted on eyepacs_val; cannot run --gate-only mode."
+        )
+
+    device = (
+        torch.device("cpu")
+        if args.gate_only
+        else torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
+    )
+
     print("=" * 75)
-    print(f"Basira AI — Phase 6: Synthetic Robustness Stress Testing")
+    mode_label = "Gate-Only Recomputation (No Model Inference)" if args.gate_only else "Synthetic Robustness Stress Testing"
+    print(f"Basira AI — Phase 6: {mode_label}")
     print(f"Run Name       : {run_name}")
-    print(f"Checkpoint     : {ckpt_path}")
+    if ckpt_path is not None:
+        print(f"Checkpoint     : {ckpt_path}")
     print(f"Operating Thr  : {threshold:.4f} (Frozen on VAL)")
     print(f"Device         : {device}")
     print(f"Sampling Size  : {args.sample_size} (eyepacs_test)")
+    print(f"Gate Sample N  : {gate_sample_size} per dataset")
     print(f"Random Seed    : {args.seed}")
     print("=" * 75)
 
@@ -878,7 +1132,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             corruptions=args.corruptions,
             severities=args.severities,
             seed=args.seed,
-            sample_size=100,
+            sample_size=gate_sample_size if args.gate_only else 100,
         )
         for c_type in args.corruptions:
             recs = val_gate_detection.get(c_type, [])
@@ -886,61 +1140,115 @@ def main(argv: Optional[list[str]] = None) -> None:
                 r5 = recs[-1]
                 print(
                     f"  eyepacs_val | {c_type} sev={r5['severity']}: "
-                    f"gate rejection = {r5['gate_rejection_rate_10pct'] * 100:.1f}%"
+                    f"gate rejection (10%) = {r5['gate_rejection_rate_10pct'] * 100:.1f}%"
                 )
 
-    # 4. Instantiate Model
-    model, _ = build_and_load_model(ckpt_path, device=device, cfg=cfg)
-
-    # 5. Execute robustness stress testing (resumable via partial files)
     partial_dir = report_dir / "robustness_partial"
     partial_dir.mkdir(parents=True, exist_ok=True)
 
-    for dname in args.datasets:
-        # Resume: skip datasets that already have a partial result file
-        partial_file = partial_dir / f"{dname}.json"
-        if partial_file.exists() and not args.force:
-            print(f"Skipping '{dname}', already done (partial exists: {partial_file.name})")
-            continue
+    # Seed any missing partial from existing robustness_results.json if present in --gate-only mode
+    existing_all_results: dict[str, dict[str, Any]] = {}
+    if args.gate_only and results_json_path.exists():
+        try:
+            with open(results_json_path, "r", encoding="utf-8") as f:
+                existing_all_results = json.load(f).get("results", {})
+        except Exception:
+            existing_all_results = {}
 
-        pred_csv = report_dir / f"{dname}_predictions.csv"
-        if not pred_csv.exists():
-            print(f"Predictions CSV '{pred_csv.name}' not found. Skipping '{dname}'.")
-            continue
+    if args.gate_only:
+        assert gate is not None
+        for dname in args.datasets:
+            partial_file = partial_dir / f"{dname}.json"
+            if partial_file.exists():
+                with open(partial_file, "r", encoding="utf-8") as f:
+                    existing_partial = json.load(f)
+            elif dname in existing_all_results:
+                existing_partial = existing_all_results[dname]
+            else:
+                print(f"No existing partial result found for '{dname}'. Skipping.")
+                continue
 
-        df_d = pd.read_csv(pred_csv)
-        print(f"\nProcessing dataset: '{dname}' ({len(df_d):,} total images)...")
+            pred_csv = report_dir / f"{dname}_predictions.csv"
+            if not pred_csv.exists():
+                print(f"Predictions CSV '{pred_csv.name}' not found. Skipping '{dname}'.")
+                continue
 
-        # Stratified sampling for eyepacs_test
-        if dname == "eyepacs_test" and len(df_d) > args.sample_size:
-            strat_labels = (df_d["grade"].values >= 2).astype(int) if "grade" in df_d.columns else None
-            sss = StratifiedShuffleSplit(n_splits=1, train_size=args.sample_size, random_state=args.seed)
-            sub_idx, _ = next(sss.split(df_d, strat_labels))
-            df_eval = df_d.iloc[sub_idx].reset_index(drop=True)
-            print(f"  ✓ Subsampled {len(df_eval):,} stratified images from {dname}.")
-        else:
-            df_eval = df_d
+            df_d = pd.read_csv(pred_csv)
+            print(f"\n[gate-only] Updating Quality Gate rates for '{dname}' (pool={len(df_d):,}, gate_n={min(gate_sample_size, len(df_d))})...")
 
-        d_res = evaluate_corrupted_dataset(
-            model=model,
-            df_eval=df_eval,
-            dataset_name=dname,
-            scaler=scaler,
-            operating_threshold=threshold,
-            gate=gate,
-            cfg=cfg,
-            device=device,
-            corruptions=args.corruptions,
-            severities=args.severities,
-            seed=args.seed,
-        )
+            if dname == "eyepacs_test" and len(df_d) > args.sample_size:
+                strat_labels = (df_d["grade"].values >= 2).astype(int) if "grade" in df_d.columns else None
+                sss = StratifiedShuffleSplit(n_splits=1, train_size=args.sample_size, random_state=args.seed)
+                sub_idx, _ = next(sss.split(df_d, strat_labels))
+                df_eval = df_d.iloc[sub_idx].reset_index(drop=True)
+            else:
+                df_eval = df_d
 
-        # Atomically save partial result for this dataset
-        save_partial_result(partial_dir, dname, d_res)
-        print(f"  ✓ Saved partial result: {partial_file.name}")
+            updated_partial = recompute_dataset_gate_only(
+                existing_partial=existing_partial,
+                df_eval=df_eval,
+                dataset_name=dname,
+                gate=gate,
+                cfg=cfg,
+                corruptions=args.corruptions,
+                severities=args.severities,
+                seed=args.seed,
+                gate_sample_size=gate_sample_size,
+            )
+            save_partial_result(partial_dir, dname, updated_partial)
+            print(f"  ✓ Updated partial result (AUCs preserved): {partial_file.name}")
+    else:
+        # 4. Instantiate Model
+        assert ckpt_path is not None
+        model, _ = build_and_load_model(ckpt_path, device=device, cfg=cfg)
 
-        clean_auc = d_res["clean_baseline"]["auc"]
-        print(f"  ✓ Clean Baseline AUC: {clean_auc:.4f}")
+        # 5. Execute robustness stress testing (resumable via partial files)
+        for dname in args.datasets:
+            # Resume: skip datasets that already have a partial result file
+            partial_file = partial_dir / f"{dname}.json"
+            if partial_file.exists() and not args.force:
+                print(f"Skipping '{dname}', already done (partial exists: {partial_file.name})")
+                continue
+
+            pred_csv = report_dir / f"{dname}_predictions.csv"
+            if not pred_csv.exists():
+                print(f"Predictions CSV '{pred_csv.name}' not found. Skipping '{dname}'.")
+                continue
+
+            df_d = pd.read_csv(pred_csv)
+            print(f"\nProcessing dataset: '{dname}' ({len(df_d):,} total images)...")
+
+            # Stratified sampling for eyepacs_test
+            if dname == "eyepacs_test" and len(df_d) > args.sample_size:
+                strat_labels = (df_d["grade"].values >= 2).astype(int) if "grade" in df_d.columns else None
+                sss = StratifiedShuffleSplit(n_splits=1, train_size=args.sample_size, random_state=args.seed)
+                sub_idx, _ = next(sss.split(df_d, strat_labels))
+                df_eval = df_d.iloc[sub_idx].reset_index(drop=True)
+                print(f"  ✓ Subsampled {len(df_eval):,} stratified images from {dname}.")
+            else:
+                df_eval = df_d
+
+            d_res = evaluate_corrupted_dataset(
+                model=model,
+                df_eval=df_eval,
+                dataset_name=dname,
+                scaler=scaler,
+                operating_threshold=threshold,
+                gate=gate,
+                cfg=cfg,
+                device=device,
+                corruptions=args.corruptions,
+                severities=args.severities,
+                seed=args.seed,
+                gate_sample_size=gate_sample_size,
+            )
+
+            # Atomically save partial result for this dataset
+            save_partial_result(partial_dir, dname, d_res)
+            print(f"  ✓ Saved partial result: {partial_file.name}")
+
+            clean_auc = d_res["clean_baseline"]["auc"]
+            print(f"  ✓ Clean Baseline AUC: {clean_auc:.4f}")
 
     # 6. Merge ALL partial results (including from previous runs) into the final report
     robustness_results = load_partial_results(partial_dir)
