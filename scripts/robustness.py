@@ -321,6 +321,30 @@ def evaluate_corrupted_dataset(
     clean_metrics = compute_robustness_cell_metrics(clean_labels, clean_probs, operating_threshold)
     clean_auc = clean_metrics["auc"]
     clean_worst_auc = clean_metrics["worst_case_auc"]
+
+    # Measure clean (severity 0) Quality Gate rejection rate on the exact same sample
+    # used across this dataset's corruption cells.
+    gate_sample_items: list[tuple[int, np.ndarray]] = []
+    clean_rej_rate_10 = float("nan")
+    if gate is not None and gate.is_fitted:
+        sample_n = min(50, len(df_eval))
+        for s_i in range(sample_n):
+            row_s = df_eval.iloc[s_i]
+            img_id_s = str(row_s["image_id"]).strip()
+            c_src_s = resolve_cache_source(str(row_s.get("source", dataset_name)))
+            c_path_s = cache_path(c_src_s, img_id_s, cfg)
+            if c_path_s.exists():
+                with Image.open(c_path_s) as pimg:
+                    gate_sample_items.append((s_i, np.array(pimg.convert("RGB"))))
+        if gate_sample_items:
+            clean_qms = [compute_image_quality_metrics(raw_arr) for _, raw_arr in gate_sample_items]
+            clean_dec = gate.predict(pd.DataFrame(clean_qms))
+            clean_rej_rate_10 = float(np.mean(clean_dec.get("is_reject_10%", [False])))
+        else:
+            clean_rej_rate_10 = 0.0
+
+    clean_metrics["gate_rejection_rate_10pct"] = clean_rej_rate_10
+    clean_metrics["gate_sample_n"] = len(gate_sample_items)
     dataset_results["clean_baseline"] = clean_metrics
 
     # 2. Corruptions Evaluation
@@ -347,29 +371,20 @@ def evaluate_corrupted_dataset(
                     f"{cell_metrics['n_nan']}/{cell_metrics['n_total']} NaN predictions."
                 )
 
-            # Quality Gate Rejection Rate check on corrupted sample
+            # Quality Gate Rejection Rate check on the same sample used for severity 0
             rej_rate_10 = float("nan")
             if gate is not None and gate.is_fitted:
-                # Sample 50 images to evaluate gate response on corrupted inputs
-                sample_n = min(50, len(df_eval))
-                rej_count = 0
-                for s_i in range(sample_n):
-                    row_s = df_eval.iloc[s_i]
-                    img_id_s = str(row_s["image_id"]).strip()
-                    c_src_s = resolve_cache_source(str(row_s.get("source", dataset_name)))
-                    c_path_s = cache_path(c_src_s, img_id_s, cfg)
-                    if c_path_s.exists():
-                        with Image.open(c_path_s) as pimg:
-                            raw_arr = np.array(pimg.convert("RGB"))
+                if gate_sample_items:
+                    c_qms = []
+                    for s_i, raw_arr in gate_sample_items:
                         c_arr = apply_corruption(
                             raw_arr, c_type, sev, seed=seed + s_i * 100 + sev
                         )
-                        qm = compute_image_quality_metrics(c_arr)
-                        df_single = pd.DataFrame([qm])
-                        dec = gate.predict(df_single)
-                        if dec.get("is_reject_10%", [False])[0]:
-                            rej_count += 1
-                rej_rate_10 = float(rej_count / sample_n) if sample_n > 0 else 0.0
+                        c_qms.append(compute_image_quality_metrics(c_arr))
+                    dec = gate.predict(pd.DataFrame(c_qms))
+                    rej_rate_10 = float(np.mean(dec.get("is_reject_10%", [False])))
+                else:
+                    rej_rate_10 = 0.0
 
             sev_record = {
                 "severity": sev,
@@ -383,13 +398,18 @@ def evaluate_corrupted_dataset(
     return dataset_results
 
 
-def plot_robustness_curves(
+def _build_robustness_figure(
     robustness_results: dict[str, dict[str, Any]],
-    output_path: pathlib.Path,
-) -> None:
-    """Plot AUC degradation and Quality Gate rejection curves across corruption severities."""
+) -> plt.Figure:
+    """Build the matplotlib figure of AUC and Quality Gate rejection curves."""
     corruptions = list(CORRUPTION_TYPES)
-    fig, axes = plt.subplots(len(corruptions), 2, figsize=(12, 3.2 * len(corruptions)), dpi=300)
+    fig, axes = plt.subplots(
+        len(corruptions),
+        2,
+        figsize=(12, 3.6 * len(corruptions)),
+        dpi=300,
+        squeeze=False,
+    )
 
     dataset_colors = {
         "eyepacs_test": "#ff7f0e",
@@ -397,6 +417,8 @@ def plot_robustness_curves(
         "messidor2_test": "#d62728",
         "idrid_test": "#9467bd",
     }
+
+    legend_handles: dict[str, Any] = {}
 
     for row_idx, c_type in enumerate(corruptions):
         ax_auc = axes[row_idx, 0]
@@ -407,38 +429,71 @@ def plot_robustness_curves(
         for dname, d_res in robustness_results.items():
             color = dataset_colors.get(dname, "#333333")
             corr_data = d_res.get("corruptions", {}).get(c_type, [])
-            clean_auc = d_res.get("clean_baseline", {}).get("auc", float("nan"))
+            clean_base = d_res.get("clean_baseline", {})
+            clean_auc = clean_base.get("auc", float("nan"))
+            clean_gate = clean_base.get("gate_rejection_rate_10pct", float("nan"))
 
             if not corr_data:
                 continue
 
             sevs = [0] + [item["severity"] for item in corr_data]
             aucs = [clean_auc] + [item["auc"] for item in corr_data]
-            gates = [0.10] + [item["gate_rejection_rate_10pct"] for item in corr_data]
+            gates = [clean_gate] + [item["gate_rejection_rate_10pct"] for item in corr_data]
 
-            ax_auc.plot(sevs, aucs, "o-", color=color, lw=2, label=dname)
-            ax_gate.plot(sevs, np.array(gates) * 100, "s--", color=color, lw=1.8, label=dname)
+            (line_auc,) = ax_auc.plot(sevs, aucs, "o-", color=color, lw=2, label=dname)
+            ax_gate.plot(sevs, np.array(gates, dtype=float) * 100.0, "s--", color=color, lw=1.8, label=dname)
+            if dname not in legend_handles:
+                legend_handles[dname] = line_auc
 
         ax_auc.set_title(f"{c_title} — Diagnostic AUC vs. Severity", fontweight="bold", fontsize=10)
         ax_auc.set_xlabel("Severity Level (0 = Clean, 1-5)", fontsize=9)
         ax_auc.set_ylabel("AUC", fontsize=9)
         ax_auc.set_ylim([0.45, 1.0])
         ax_auc.grid(True, linestyle=":", alpha=0.6)
-        if row_idx == 0:
-            ax_auc.legend(fontsize=8, loc="lower left")
 
         ax_gate.set_title(f"{c_title} — Quality Gate Rejection Rate (%)", fontweight="bold", fontsize=10)
         ax_gate.set_xlabel("Severity Level (0 = Clean, 1-5)", fontsize=9)
         ax_gate.set_ylabel("Rejection Rate (%)", fontsize=9)
         ax_gate.set_ylim([-5, 105])
         ax_gate.grid(True, linestyle=":", alpha=0.6)
-        if row_idx == 0:
-            ax_gate.legend(fontsize=8, loc="upper left")
 
-    fig.tight_layout()
+        if c_type == "gaussian_noise":
+            ax_gate.text(
+                0.5,
+                -0.25,
+                "Note: All datasets overlap at 100% rejection across severities 1–5.",
+                transform=ax_gate.transAxes,
+                ha="center",
+                va="top",
+                fontsize=8,
+                style="italic",
+                color="#444444",
+            )
+
+    if legend_handles:
+        fig.legend(
+            list(legend_handles.values()),
+            list(legend_handles.keys()),
+            loc="lower center",
+            ncol=min(4, len(legend_handles)),
+            frameon=True,
+            fontsize=9,
+            bbox_to_anchor=(0.5, 0.005),
+        )
+
+    fig.tight_layout(rect=[0.0, 0.03, 1.0, 1.0], h_pad=2.2)
+    return fig
+
+
+def plot_robustness_curves(
+    robustness_results: dict[str, dict[str, Any]],
+    output_path: pathlib.Path,
+) -> None:
+    """Plot AUC degradation and Quality Gate rejection curves across corruption severities."""
+    fig = _build_robustness_figure(robustness_results)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.parent / f".tmp_{os.getpid()}_{output_path.name}"
-    fig.savefig(tmp_path, dpi=300)
+    fig.savefig(tmp_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     os.replace(tmp_path, output_path)
 
@@ -576,6 +631,24 @@ def generate_robustness_markdown(
             lines.append(
                 f"| `{dname}` | {c_type} | {sev} | {n_nan} / {n_tot} | `{v_auc:.4f}` | `{w_auc:.4f}` |"
             )
+
+    # Small table of measured clean (severity 0) Quality Gate rejection rates per dataset
+    lines.extend([
+        "",
+        "## 1c. Clean Baseline Quality Gate Rejection Rates (Severity 0)",
+        "",
+        "| Dataset | Clean Gate Rejection Rate (%) | Sample N | Clean AUC |",
+        "|:---|:---:|:---:|:---:|",
+    ])
+    for dname, d_res in robustness_results.items():
+        clean_base = d_res.get("clean_baseline", {})
+        clean_auc_v = clean_base.get("auc", float("nan"))
+        clean_rej = clean_base.get("gate_rejection_rate_10pct", float("nan"))
+        clean_sample_n = clean_base.get("gate_sample_n", "—")
+        clean_rej_str = f"{clean_rej * 100:.1f}%" if not np.isnan(clean_rej) else "N/A"
+        lines.append(
+            f"| `{dname}` | `{clean_rej_str}` | {clean_sample_n} | `{clean_auc_v:.4f}` |"
+        )
 
     # Section 2: Exact severity parameters
     lines.extend([

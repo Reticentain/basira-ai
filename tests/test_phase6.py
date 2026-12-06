@@ -765,3 +765,203 @@ class TestRobustnessResumeMerge:
         assert "eyepacs_test" in md
         assert "aptos_deduped" in md
         assert "Worst-Case Summary" in md
+
+
+class TestRobustnessFigureAndCleanGateRates:
+    """Tests that severity-0 gate-rejection points come from measured clean rates."""
+
+    def test_figure_uses_measured_clean_rates_at_severity_zero_and_places_legend_and_note(self, tmp_path):
+        import matplotlib.pyplot as plt
+        from scripts.robustness import (
+            _build_robustness_figure,
+            generate_robustness_markdown,
+            plot_robustness_curves,
+        )
+        from basira.eval.corruptions import CORRUPTION_TYPES
+
+        robustness_results = {
+            "eyepacs_test": {
+                "n_evaluated": 50,
+                "clean_baseline": {
+                    "auc": 0.94,
+                    "sensitivity": 0.88,
+                    "specificity": 0.90,
+                    "n_total": 50,
+                    "n_valid": 50,
+                    "n_nan": 0,
+                    "worst_case_auc": 0.94,
+                    "worst_case_sensitivity": 0.88,
+                    "worst_case_specificity": 0.90,
+                    "gate_rejection_rate_10pct": 0.24,  # 24.0% (NOT 10%)
+                    "gate_sample_n": 50,
+                },
+                "corruptions": {
+                    c_type: [
+                        {
+                            "severity": s,
+                            "auc": 0.94 - 0.02 * s,
+                            "sensitivity": 0.85,
+                            "specificity": 0.88,
+                            "n_total": 50,
+                            "n_valid": 50,
+                            "n_nan": 0,
+                            "worst_case_auc": 0.94 - 0.02 * s,
+                            "worst_case_sensitivity": 0.85,
+                            "worst_case_specificity": 0.88,
+                            "auc_drop": 0.02 * s,
+                            "worst_case_auc_drop": 0.02 * s,
+                            "gate_rejection_rate_10pct": 1.0 if c_type == "gaussian_noise" else min(1.0, 0.24 + 0.1 * s),
+                        }
+                        for s in [1, 2, 3, 4, 5]
+                    ]
+                    for c_type in CORRUPTION_TYPES
+                },
+            },
+            "aptos_deduped": {
+                "n_evaluated": 50,
+                "clean_baseline": {
+                    "auc": 0.96,
+                    "sensitivity": 0.86,
+                    "specificity": 0.91,
+                    "n_total": 50,
+                    "n_valid": 50,
+                    "n_nan": 0,
+                    "worst_case_auc": 0.96,
+                    "worst_case_sensitivity": 0.86,
+                    "worst_case_specificity": 0.91,
+                    "gate_rejection_rate_10pct": 0.02,  # 2.0% (NOT 10%)
+                    "gate_sample_n": 50,
+                },
+                "corruptions": {
+                    c_type: [
+                        {
+                            "severity": s,
+                            "auc": 0.96 - 0.01 * s,
+                            "sensitivity": 0.84,
+                            "specificity": 0.89,
+                            "n_total": 50,
+                            "n_valid": 50,
+                            "n_nan": 0,
+                            "worst_case_auc": 0.96 - 0.01 * s,
+                            "worst_case_sensitivity": 0.84,
+                            "worst_case_specificity": 0.89,
+                            "auc_drop": 0.01 * s,
+                            "worst_case_auc_drop": 0.01 * s,
+                            "gate_rejection_rate_10pct": 1.0 if c_type == "gaussian_noise" else min(1.0, 0.02 + 0.12 * s),
+                        }
+                        for s in [1, 2, 3, 4, 5]
+                    ]
+                    for c_type in CORRUPTION_TYPES
+                },
+            },
+        }
+
+        fig = _build_robustness_figure(robustness_results)
+        try:
+            # Verify severity-0 points in every gate-rejection panel equal measured clean rates (24.0% and 2.0%)
+            for row_idx, c_type in enumerate(CORRUPTION_TYPES):
+                ax_gate = fig.axes[row_idx * 2 + 1]
+                lines_by_label = {line.get_label(): line for line in ax_gate.get_lines()}
+                assert lines_by_label["eyepacs_test"].get_xdata()[0] == 0
+                assert lines_by_label["eyepacs_test"].get_ydata()[0] == pytest.approx(24.0)
+                assert lines_by_label["aptos_deduped"].get_xdata()[0] == 0
+                assert lines_by_label["aptos_deduped"].get_ydata()[0] == pytest.approx(2.0)
+
+            # Verify legends are moved out of the plot axes (shared figure legend below panels)
+            assert len(fig.legends) == 1
+            assert all(ax.get_legend() is None for ax in fig.axes)
+
+            # Verify note under gaussian_noise gate panel
+            noise_row = list(CORRUPTION_TYPES).index("gaussian_noise")
+            ax_noise_gate = fig.axes[noise_row * 2 + 1]
+            note_texts = [t.get_text() for t in ax_noise_gate.texts]
+            assert any("overlap at 100%" in t.lower() for t in note_texts)
+        finally:
+            plt.close(fig)
+
+        # Verify plot_robustness_curves writes the PNG atomically
+        out_png = tmp_path / "robustness_curves.png"
+        plot_robustness_curves(robustness_results, out_png)
+        assert out_png.exists() and out_png.stat().st_size > 0
+
+        # Verify clean gate rates table in markdown summary
+        md = generate_robustness_markdown("test_run", 0.2785, robustness_results)
+        assert "Clean Baseline Quality Gate Rejection Rates (Severity 0)" in md
+        assert "`24.0%`" in md
+        assert "`2.0%`" in md
+
+    def test_evaluate_corrupted_dataset_measures_clean_gate_rate_on_same_sample(self, tmp_path, monkeypatch):
+        """evaluate_corrupted_dataset must measure clean rejection rate on the same sample used for corruptions."""
+        from types import SimpleNamespace
+        from PIL import Image as PILImage
+        from basira.eval.calibration import PlattScaler
+        from scripts.robustness import evaluate_corrupted_dataset
+
+        cache_dir = tmp_path / "cache"
+        (cache_dir / "eyepacs_test").mkdir(parents=True)
+
+        # 4 images: 2 blurred cleanly (rejected by gate), 2 sharp cleanly (accepted by gate) -> 50% clean rate
+        rows = []
+        sharp_img = create_synthetic_fundus_image(h=64, w=64, radius=24, with_patterns=True)
+        blur_img = apply_corruption(sharp_img, "gaussian_blur", severity=5, keep_background_zeroed=True)
+        for i in range(4):
+            img_id = f"img_{i}"
+            arr = blur_img if i < 2 else sharp_img
+            PILImage.fromarray(arr).save(cache_dir / "eyepacs_test" / f"{img_id}.png")
+            rows.append({"image_id": img_id, "source": "eyepacs_test", "grade": 2 if i % 2 else 0})
+
+        df_eval = pd.DataFrame(rows)
+        monkeypatch.setattr(
+            "scripts.robustness.cache_path",
+            lambda src, img_id, cfg: cache_dir / src / f"{img_id}.png",
+        )
+        monkeypatch.setattr("scripts.robustness.resolve_cache_source", lambda s: s)
+
+        sharp_m = compute_image_quality_metrics(sharp_img)
+        blur_m = compute_image_quality_metrics(blur_img)
+        mid_sharp = (sharp_m["sharpness"] + blur_m["sharpness"]) / 2.0
+
+        # Gate trained so blurred images fail sharpness (< mid_sharp) and sharp images pass
+        val_df = pd.DataFrame({
+            "sharpness": [mid_sharp + 10.0] * 18 + [mid_sharp - 10.0] * 2,
+            "noise_sigma": [sharp_m["noise_sigma"]] * 20,
+            "contrast": [sharp_m["contrast"]] * 20,
+            "retina_fill_fraction": [sharp_m["retina_fill_fraction"]] * 20,
+            "mean_brightness": [sharp_m["mean_brightness"]] * 20,
+        })
+        gate = QualityGate(rejection_rates=(0.10,)).fit(val_df)
+
+        class _SimpleModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.full((x.shape[0],), 0.2, dtype=torch.float32, device=x.device)
+
+        cfg = SimpleNamespace(
+            image=SimpleNamespace(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        )
+        scaler = PlattScaler(slope=1.0, intercept=0.0)
+        scaler.is_fitted = True
+
+        res = evaluate_corrupted_dataset(
+            model=_SimpleModel(),
+            df_eval=df_eval,
+            dataset_name="eyepacs_test",
+            scaler=scaler,
+            operating_threshold=0.5,
+            gate=gate,
+            cfg=cfg,
+            device=torch.device("cpu"),
+            corruptions=["gaussian_blur"],
+            severities=[5],
+            seed=42,
+            batch_size=4,
+        )
+
+        # Clean sample has 2/4 rejected = 0.50 (NOT hard-coded 0.10)
+        assert res["clean_baseline"]["gate_sample_n"] == 4
+        assert res["clean_baseline"]["gate_rejection_rate_10pct"] == pytest.approx(0.50)
+        # Under severity-5 blur on the exact same 4 images, all 4/4 are rejected = 1.0
+        assert res["corruptions"]["gaussian_blur"][0]["gate_rejection_rate_10pct"] == pytest.approx(1.0)
