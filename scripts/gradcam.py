@@ -50,53 +50,21 @@ if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 from basira.config import apply_overrides, load_config
-from basira.data.cache import cache_path
+from basira.data.cache import cache_path, sync_image_cfg_from_cache_tag
 from basira.data.dataset import resolve_cache_source
+from basira.models.backbone import (
+    find_last_feature_layer,
+    get_spatial_feature_layers,
+    resolve_timm_backbone_name,
+)
 
 
 def get_conv_layer_info(model: nn.Module, input_size: tuple[int, int] = (256, 256)) -> list[dict[str, Any]]:
     """
-    Record name, module, and output spatial resolution (H, W) for all nn.Conv2d layers.
+    Record name, module, and output spatial resolution (H, W) for spatial feature layers
+    (filtering out 1x1 post-pooling conv layers such as MobileNetV3's conv_head).
     """
-    conv_info: list[dict[str, Any]] = []
-    hooks = []
-
-    def make_hook(name: str, mod: nn.Module):
-        def hook(m, inp, out):
-            if isinstance(out, torch.Tensor) and out.ndim == 4:
-                conv_info.append({
-                    "name": name,
-                    "module": mod,
-                    "shape": (out.shape[2], out.shape[3]),
-                })
-        return hook
-
-    for name, mod in model.named_modules():
-        if isinstance(mod, nn.Conv2d):
-            h = mod.register_forward_hook(make_hook(name, mod))
-            hooks.append(h)
-
-    was_training = model.training
-    model.eval()
-    try:
-        device = next(model.parameters()).device
-    except StopIteration:
-        device = torch.device("cpu")
-
-    dummy_input = torch.zeros(1, 3, input_size[0], input_size[1], device=device)
-    with torch.no_grad():
-        try:
-            _ = model(dummy_input)
-        except Exception:
-            pass
-
-    for h in hooks:
-        h.remove()
-
-    if was_training:
-        model.train()
-
-    return conv_info
+    return get_spatial_feature_layers(model, input_size=input_size, conv_only=False)
 
 
 def select_target_layer(
@@ -194,10 +162,13 @@ class GradCAM:
         model: nn.Module,
         target_layer: Optional[nn.Module] = None,
         layer_name: Optional[str] = None,
+        input_size: tuple[int, int] = (256, 256),
     ) -> None:
         self.model = model
         if target_layer is None:
-            mod, name, res = select_target_layer(model, layer_spec=layer_name)
+            mod, name, res = select_target_layer(
+                model, layer_spec=layer_name, input_size=input_size
+            )
             self.target_layer = mod
             self.layer_name = name
             self.map_resolution: Optional[tuple[int, int]] = res
@@ -213,15 +184,13 @@ class GradCAM:
         self.bwd_hook = self.target_layer.register_full_backward_hook(self._save_gradients)
 
     @staticmethod
-    def find_last_conv_layer(model: nn.Module) -> nn.Module:
-        """Locate the deepest nn.Conv2d module in the network."""
-        last_conv = None
-        for m in model.modules():
-            if isinstance(m, nn.Conv2d):
-                last_conv = m
-        if last_conv is None:
-            raise ValueError("No nn.Conv2d layer found in the model architecture.")
-        return last_conv
+    def find_last_conv_layer(
+        model: nn.Module,
+        input_size: tuple[int, int] = (256, 256),
+    ) -> nn.Module:
+        """Locate the deepest pre-pooling spatial feature / nn.Conv2d layer generically."""
+        mod, _, _ = find_last_feature_layer(model, input_size=input_size)
+        return mod
 
     def _save_activations(self, module: nn.Module, inp: Any, out: torch.Tensor) -> None:
         self.activations = out
@@ -475,12 +444,17 @@ def load_model_for_gradcam(
     ckpt_path: pathlib.Path,
     device: torch.device,
     cfg: Any,
+    backbone_override: Optional[str] = None,
 ) -> nn.Module:
     """Load model checkpoint for Grad-CAM inspection."""
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
 
     backbone = None
-    if isinstance(ckpt, dict) and ckpt.get("config"):
+    if backbone_override:
+        backbone = backbone_override
+    elif isinstance(ckpt, dict) and ckpt.get("model"):
+        backbone = ckpt.get("model")
+    elif isinstance(ckpt, dict) and ckpt.get("config"):
         cfg_in_ckpt = ckpt["config"]
         if isinstance(cfg_in_ckpt, dict):
             backbone = cfg_in_ckpt.get("model", {}).get("backbone")
@@ -491,7 +465,7 @@ def load_model_for_gradcam(
     if not backbone:
         backbone = "efficientnet_b0"
 
-    timm_name = "mobilenetv3_large_100" if backbone in ("mobilenetv3", "mobilenetv3_large_100") else backbone
+    timm_name = resolve_timm_backbone_name(backbone)
     model = timm.create_model(timm_name, pretrained=False, num_classes=1)
 
     state_dict = ckpt["model_state_dict"] if (isinstance(ckpt, dict) and "model_state_dict" in ckpt) else ckpt
@@ -506,6 +480,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     cfg = load_config()
     if args.set:
         apply_overrides(cfg, args.set)
+    sync_image_cfg_from_cache_tag(cfg)
 
     run_name = args.run_name.strip()
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -547,7 +522,8 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     # 3. Model and Transform setup
     model = load_model_for_gradcam(ckpt_path, device, cfg)
-    gradcam = GradCAM(model, layer_name=args.layer)
+    img_size = int(cfg.image.size)
+    gradcam = GradCAM(model, layer_name=args.layer, input_size=(img_size, img_size))
 
     res_str = (
         f"{gradcam.map_resolution[0]}x{gradcam.map_resolution[1]}"

@@ -18,6 +18,8 @@ from omegaconf import DictConfig
 from scipy.special import expit
 from torch.utils.data import DataLoader
 
+from basira.models.backbone import resolve_timm_backbone_name
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent.parent
 
 
@@ -80,6 +82,8 @@ def build_and_load_model(
     backbone = None
     if backbone_override:
         backbone = backbone_override
+    elif isinstance(ckpt, dict) and ckpt.get("model"):
+        backbone = ckpt.get("model")
     elif isinstance(ckpt, dict) and ckpt.get("config"):
         cfg_in_ckpt = ckpt["config"]
         if isinstance(cfg_in_ckpt, dict):
@@ -91,7 +95,7 @@ def build_and_load_model(
     if not backbone:
         backbone = "efficientnet_b0"
 
-    timm_name = "mobilenetv3_large_100" if backbone in ("mobilenetv3", "mobilenetv3_large_100") else backbone
+    timm_name = resolve_timm_backbone_name(backbone)
 
     # Task is binary referable DR: 1 logit output
     model = timm.create_model(timm_name, pretrained=False, num_classes=1)

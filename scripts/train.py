@@ -35,6 +35,7 @@ import pandas as pd
 import timm
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 
@@ -46,7 +47,7 @@ if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 from basira.config import apply_overrides, load_config
-from basira.data.augmentations import get_aug_flags
+from basira.data.augmentations import get_aug_flags, is_flag_enabled
 from basira.data.cache import (
     _STANDARD_TAG_RE,
     compute_cache_tag,
@@ -62,6 +63,11 @@ from basira.eval.metrics import (
     expected_calibration_error,
     quadratic_weighted_kappa,
     sensitivity_at_specificity,
+)
+from basira.models.backbone import (
+    build_timm_model,
+    resolve_timm_backbone_name,
+    sanitize_backbone_for_run_name,
 )
 
 
@@ -147,6 +153,150 @@ def restore_rng_states(rng: dict[str, Any], device: torch.device) -> None:
         torch.cuda.set_rng_state_all(cuda_states)
 
 
+def is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if exception represents a CUDA out-of-memory condition."""
+    oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    msg = str(exc).lower()
+    return "out of memory" in msg and ("cuda" in msg or "cublas" in msg or "cudnn" in msg or isinstance(exc, RuntimeError))
+
+
+def load_teacher_logits_map(logits_path: str | pathlib.Path) -> dict[str, float]:
+    """
+    Load per-image teacher logits keyed by `image_id` from .csv, .json, or .pt/.pth.
+
+    # CAVEAT: Teacher logits generated on training images are in-sample predictions
+    # and can be systematically overconfident compared to held-out data.
+    """
+    p = pathlib.Path(logits_path)
+    if not p.exists():
+        raise FileNotFoundError(f"Teacher logits file not found: {p}")
+
+    suffix = p.suffix.lower()
+    mapping: dict[str, float] = {}
+
+    if suffix == ".json":
+        with open(p, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        raw = payload.get("logits", payload) if isinstance(payload, dict) else {}
+        mapping = {str(k).strip(): float(v) for k, v in raw.items()}
+    elif suffix in (".pt", ".pth"):
+        payload = torch.load(p, map_location="cpu", weights_only=False)
+        raw = payload.get("logits", payload) if isinstance(payload, dict) else {}
+        mapping = {str(k).strip(): float(v) for k, v in raw.items()}
+    else:
+        df_l = pd.read_csv(p, dtype={"image_id": str})
+        if "image_id" not in df_l.columns or "teacher_logit" not in df_l.columns:
+            raise ValueError(
+                f"Teacher logits CSV '{p}' must contain columns ['image_id', 'teacher_logit']."
+            )
+        for _, row in df_l.iterrows():
+            mapping[str(row["image_id"]).strip()] = float(row["teacher_logit"])
+
+    if not mapping:
+        raise ValueError(f"Teacher logits file '{p}' contained no entries.")
+
+    bad = [k for k, v in mapping.items() if not np.isfinite(v)]
+    if bad:
+        raise ValueError(
+            f"Teacher logits file '{p}' contains {len(bad)} non-finite logit(s) (e.g. {bad[:5]})."
+        )
+    return mapping
+
+
+def compute_distillation_loss(
+    student_logits: torch.Tensor,
+    hard_targets: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    hard_criterion: nn.Module,
+    alpha: float = 0.5,
+    temperature: float = 2.0,
+) -> torch.Tensor:
+    """
+    Compute offline knowledge distillation loss:
+      loss = (1 - alpha) * BCE(hard_labels, pos_weight)
+             + alpha * BCE(student_logit / T, sigmoid(teacher_logit / T)) * T^2
+
+    # CAVEAT: Teacher logits on training images are in-sample predictions and are
+    # often overconfident; alpha and T soften their influence while eyepacs_val
+    # hard labels govern model selection.
+    """
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError(f"Distillation alpha must be in [0, 1], got {alpha}")
+    if temperature <= 0.0:
+        raise ValueError(f"Distillation temperature T must be > 0, got {temperature}")
+
+    s_logits = student_logits.view(-1)
+    h_targets = hard_targets.view(-1)
+    t_logits = teacher_logits.view(-1).to(device=s_logits.device, dtype=s_logits.dtype)
+
+    loss_hard = hard_criterion(s_logits, h_targets)
+    soft_targets = torch.sigmoid(t_logits / float(temperature))
+    loss_kd = F.binary_cross_entropy_with_logits(
+        s_logits / float(temperature),
+        soft_targets,
+    ) * (float(temperature) ** 2)
+
+    return (1.0 - float(alpha)) * loss_hard + float(alpha) * loss_kd
+
+
+def resolve_training_settings(
+    cfg: DictConfig,
+    cli_overrides: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """
+    Resolve opt-in memory/speed and distillation settings while preserving exact
+    prior defaults when no new options are enabled.
+    """
+    overrides = cli_overrides or []
+    train_cfg = cfg.get("train", None) if hasattr(cfg, "get") else None
+
+    channels_last = False
+    if train_cfg is not None and hasattr(train_cfg, "get"):
+        channels_last = is_flag_enabled(train_cfg.get("channels_last", False))
+
+    oom_fallback = False
+    if train_cfg is not None and hasattr(train_cfg, "get"):
+        oom_fallback = is_flag_enabled(train_cfg.get("oom_fallback", False))
+
+    effective_batch_size = int(cfg.training.batch_size)
+    accum_steps = int(cfg.training.get("accumulation_steps", 1))
+    if train_cfg is not None and hasattr(train_cfg, "get") and train_cfg.get("accum_steps", None) is not None:
+        accum_steps = int(train_cfg.get("accum_steps"))
+    accum_steps = max(1, accum_steps)
+
+    explicit_bs = any(
+        o.split("=", 1)[0].strip() == "training.batch_size" for o in overrides if "=" in o
+    )
+    if accum_steps > 1 and not explicit_bs:
+        micro_batch_size = max(1, effective_batch_size // accum_steps)
+    else:
+        micro_batch_size = effective_batch_size
+
+    distill_cfg = train_cfg.get("distill", None) if (train_cfg is not None and hasattr(train_cfg, "get")) else None
+    distill_logits_raw = distill_cfg.get("logits", None) if (distill_cfg is not None and hasattr(distill_cfg, "get")) else None
+    distill_logits = (
+        str(distill_logits_raw).strip()
+        if distill_logits_raw is not None and str(distill_logits_raw).strip() not in ("", "none", "null")
+        else None
+    )
+    distill_alpha = float(distill_cfg.get("alpha", 0.5)) if (distill_cfg is not None and hasattr(distill_cfg, "get")) else 0.5
+    distill_T = float(distill_cfg.get("T", 2.0)) if (distill_cfg is not None and hasattr(distill_cfg, "get")) else 2.0
+
+    return {
+        "channels_last": channels_last,
+        "accum_steps": accum_steps,
+        "effective_batch_size": effective_batch_size,
+        "micro_batch_size": micro_batch_size,
+        "oom_fallback": oom_fallback,
+        "distill_enabled": distill_logits is not None,
+        "distill_logits": distill_logits,
+        "distill_alpha": distill_alpha,
+        "distill_T": distill_T,
+    }
+
+
 def train_one_epoch(
     model: nn.Module,
     loader: DataLoader,
@@ -157,9 +307,14 @@ def train_one_epoch(
     use_amp: bool,
     task: str,
     max_batches: Optional[int] = None,
+    accum_steps: int = 1,
+    channels_last: bool = False,
+    distill_alpha: float = 0.5,
+    distill_T: float = 2.0,
 ) -> tuple[float, float, float]:
     """
-    Train for a single epoch.
+    Train for a single epoch with optional channels_last, gradient accumulation,
+    and offline distillation.
 
     Returns
     -------
@@ -172,26 +327,56 @@ def train_one_epoch(
     total_samples = 0
     start_time = time.time()
 
-    for batch_idx, (images, targets) in enumerate(loader):
+    accum_steps = max(1, int(accum_steps))
+    total_steps = len(loader)
+    if max_batches is not None:
+        total_steps = min(total_steps, int(max_batches))
+
+    optimizer.zero_grad(set_to_none=True)
+
+    for batch_idx, batch in enumerate(loader):
         if max_batches is not None and batch_idx >= max_batches:
             break
 
-        images = images.to(device, non_blocking=True)
+        if len(batch) == 3:
+            images, targets, teacher_logits = batch
+        else:
+            images, targets = batch
+            teacher_logits = None
+
+        if channels_last:
+            images = images.to(device, memory_format=torch.channels_last, non_blocking=True)
+        else:
+            images = images.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
         batch_size = images.size(0)
 
-        optimizer.zero_grad()
-
         with torch.amp.autocast("cuda", enabled=use_amp):
             logits = model(images)
-            if task == "referable":
+            if teacher_logits is not None:
+                if task != "referable":
+                    raise ValueError("Offline distillation is only supported for task='referable'.")
+                loss = compute_distillation_loss(
+                    student_logits=logits,
+                    hard_targets=targets,
+                    teacher_logits=teacher_logits,
+                    hard_criterion=criterion,
+                    alpha=distill_alpha,
+                    temperature=distill_T,
+                )
+            elif task == "referable":
                 loss = criterion(logits.view(-1), targets.view(-1))
             else:
                 loss = criterion(logits, targets)
 
-        scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scaler.update()
+        loss_scaled = loss / float(accum_steps) if accum_steps > 1 else loss
+        scaler.scale(loss_scaled).backward()
+
+        is_step_boundary = ((batch_idx + 1) % accum_steps == 0) or ((batch_idx + 1) >= total_steps)
+        if is_step_boundary:
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad(set_to_none=True)
 
         running_loss += loss.item() * batch_size
         total_samples += batch_size
@@ -212,6 +397,7 @@ def evaluate(
     task: str,
     target_specificity: float = 0.90,
     max_batches: Optional[int] = None,
+    channels_last: bool = False,
 ) -> dict[str, float]:
     """
     Evaluate model on validation set.
@@ -226,11 +412,15 @@ def evaluate(
     all_probs: list[float] = []
     all_preds: list[int] = []
 
-    for batch_idx, (images, targets) in enumerate(loader):
+    for batch_idx, batch in enumerate(loader):
         if max_batches is not None and batch_idx >= max_batches:
             break
 
-        images = images.to(device, non_blocking=True)
+        images, targets = batch[0], batch[1]
+        if channels_last:
+            images = images.to(device, memory_format=torch.channels_last, non_blocking=True)
+        else:
+            images = images.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
         batch_size = images.size(0)
 
@@ -401,6 +591,10 @@ def resolve_run_name(
     if robust_on:
         ablation_tokens.append("augrobust")
 
+    settings = resolve_training_settings(cfg)
+    if settings["distill_enabled"]:
+        ablation_tokens.append(f"kd_a{settings['distill_alpha']}_T{settings['distill_T']}")
+
     if explicit_run_name is not None:
         if ablation_tokens:
             missing = [t for t in ablation_tokens if t not in explicit_run_name]
@@ -411,15 +605,44 @@ def resolve_run_name(
                 )
         return explicit_run_name
 
-    if "mobilenet" in model.lower():
-        model_short = "mobilenetv3"
-    elif "efficientnet" in model.lower():
-        model_short = "efficientnet_b0" if "b0" in model.lower() else model.lower().replace("/", "_")
-    else:
-        model_short = model.lower().replace("/", "_")
+    model_short = sanitize_backbone_for_run_name(model)
 
     parts = [model_short, task, *ablation_tokens, f"seed{seed}"]
     return "_".join(parts)
+
+
+def build_train_val_loaders(
+    train_dataset: CachedFundusDataset,
+    val_dataset: CachedFundusDataset,
+    batch_size: int,
+    num_workers: int,
+    device: torch.device,
+    seed: int,
+) -> tuple[DataLoader, DataLoader]:
+    """Create train and validation DataLoaders with deterministic worker seeding."""
+    gen = torch.Generator()
+    gen.manual_seed(seed)
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        drop_last=(len(train_dataset) >= batch_size),
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=(num_workers > 0),
+        worker_init_fn=seed_worker,
+        generator=gen,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=(num_workers > 0),
+    )
+    return train_loader, val_loader
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -430,7 +653,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--model",
         type=str,
         default="efficientnet_b0",
-        help="Model backbone: 'efficientnet_b0', 'mobilenetv3', or timm identifier.",
+        help="Any timm backbone (e.g. 'efficientnet_b0', 'efficientnet_b2', 'efficientnet_b3', 'mobilenetv3_large_100', 'convnext_tiny').",
     )
     parser.add_argument(
         "--sources",
@@ -443,7 +666,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--set",
         nargs="*",
         default=[],
-        help="Config overrides as key=value pairs (e.g. training.epochs=2, output.cache_tag=..., train.aug.colour=on).",
+        help="Config overrides as key=value pairs (e.g. training.epochs=2, train.channels_last=true, train.accum_steps=2, train.oom_fallback=true, train.distill.logits=...).",
     )
     parser.add_argument("--subset", type=int, default=None, help="Train/val subset size for smoke tests.")
     parser.add_argument("--max-batches", type=int, default=None, help="Max batches per epoch for smoke tests.")
@@ -460,6 +683,10 @@ def main(argv: Optional[list[str]] = None) -> None:
         apply_overrides(cfg, args.set)
     sync_image_cfg_from_cache_tag(cfg)
 
+    # Resolve backbone & record on cfg so checkpoints always preserve exact backbone
+    timm_name = resolve_timm_backbone_name(args.model)
+    cfg.model.backbone = timm_name
+
     # Resolve seed
     seed = args.seed if args.seed is not None else int(cfg.seeds.global_seed)
     seed_everything(seed)
@@ -467,10 +694,20 @@ def main(argv: Optional[list[str]] = None) -> None:
     norm_sources = normalize_training_sources(args.sources)
     colour_on, robust_on = get_aug_flags(cfg)
     active_cache_tag = compute_cache_tag(cfg)
+    train_settings = resolve_training_settings(cfg, cli_overrides=args.set)
+
+    channels_last = bool(train_settings["channels_last"])
+    accum_steps = int(train_settings["accum_steps"])
+    effective_batch_size = int(train_settings["effective_batch_size"])
+    micro_batch_size = int(train_settings["micro_batch_size"])
+    oom_fallback = bool(train_settings["oom_fallback"])
+    distill_logits_path = train_settings["distill_logits"]
+    distill_alpha = float(train_settings["distill_alpha"])
+    distill_T = float(train_settings["distill_T"])
 
     # Resolve run name (encoding ablation when --run-name is omitted)
     run_name = resolve_run_name(
-        model=args.model,
+        model=timm_name,
         task=args.task,
         seed=seed,
         cfg=cfg,
@@ -480,16 +717,31 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     ckpt_dir = pathlib.Path(cfg.output.checkpoints) / run_name
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    last_pt_path = ckpt_dir / "last.pt"
+
+    # Peek checkpoint early on --resume so OOM-adjusted micro_batch_size / accum_steps persist
+    resumed_ckpt: Optional[dict[str, Any]] = None
+    if args.resume and last_pt_path.exists():
+        print(f"Loading checkpoint for resume: {last_pt_path}")
+        resumed_ckpt = load_checkpoint(last_pt_path, map_location="cpu")
+        if "micro_batch_size" in resumed_ckpt and "accum_steps" in resumed_ckpt:
+            micro_batch_size = int(resumed_ckpt["micro_batch_size"])
+            accum_steps = int(resumed_ckpt["accum_steps"])
 
     print("=" * 70)
     print("BASIRA AI — Training Baseline / Ablation")
     print(f"Run name        : {run_name}")
-    print(f"Model backbone  : {args.model}")
+    print(f"Model backbone  : {timm_name} (pretrained={bool(cfg.model.pretrained)})")
     print(f"Task            : {args.task}")
     print(f"Cache tag       : {active_cache_tag}")
     print(f"Train sources   : {norm_sources}")
     print(f"Val selection   : eyepacs_val ONLY")
     print(f"Augmentations   : colour={'on' if colour_on else 'off'}, robust={'on' if robust_on else 'off'}")
+    print(f"Memory / Speed  : channels_last={channels_last}, micro_batch={micro_batch_size}, accum_steps={accum_steps} (eff={micro_batch_size * accum_steps}), oom_fallback={oom_fallback}")
+    if distill_logits_path:
+        print(f"Distillation    : ON (logits={distill_logits_path}, alpha={distill_alpha}, T={distill_T})")
+    else:
+        print("Distillation    : OFF")
     print(f"Random seed     : {seed}")
     print(f"Checkpoint dir  : {ckpt_dir}")
     print(f"Device available: {'CUDA' if torch.cuda.is_available() else 'CPU'}")
@@ -518,42 +770,45 @@ def main(argv: Optional[list[str]] = None) -> None:
     src_summary = ", ".join(f"{k}={v}" for k, v in source_counts.items())
     print(f"Dataset split sizes: Train={len(df_train)} ({src_summary}), Val(eyepacs_val)={len(df_val)}")
 
-    # 2. Build Datasets
-    train_dataset = CachedFundusDataset(df_train, cfg=cfg, train=True, task=args.task)
+    # Optional offline distillation teacher logits (student uses its own cache & augmentations)
+    teacher_logits_map: Optional[dict[str, float]] = None
+    if distill_logits_path:
+        teacher_logits_map = load_teacher_logits_map(distill_logits_path)
+        print(f"Loaded {len(teacher_logits_map):,} offline teacher logits from: {distill_logits_path}")
+
+    # 2. Build Datasets & DataLoaders
+    train_dataset = CachedFundusDataset(
+        df_train,
+        cfg=cfg,
+        train=True,
+        task=args.task,
+        teacher_logits=teacher_logits_map,
+    )
     val_dataset = CachedFundusDataset(df_val, cfg=cfg, train=False, task=args.task)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     num_workers = int(cfg.training.num_workers)
-    batch_size = int(cfg.training.batch_size)
 
-    gen = torch.Generator()
-    gen.manual_seed(seed)
-
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        drop_last=True,
+    train_loader, val_loader = build_train_val_loaders(
+        train_dataset=train_dataset,
+        val_dataset=val_dataset,
+        batch_size=micro_batch_size,
         num_workers=num_workers,
-        pin_memory=(device.type == "cuda"),
-        persistent_workers=(num_workers > 0),
-        worker_init_fn=seed_worker,
-        generator=gen,
-    )
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=(device.type == "cuda"),
-        persistent_workers=(num_workers > 0),
+        device=device,
+        seed=seed,
     )
 
-    # 3. Model setup via timm
-    timm_name = "mobilenetv3_large_100" if args.model == "mobilenetv3" else args.model
+    # 3. Model setup via timm (preserving ImageNet pretrained weights when configured)
     num_classes = 1 if args.task == "referable" else 5
-    model = timm.create_model(timm_name, pretrained=bool(cfg.model.pretrained), num_classes=num_classes)
-    model.to(device)
+    model = build_timm_model(
+        backbone=timm_name,
+        pretrained=bool(cfg.model.pretrained),
+        num_classes=num_classes,
+    )
+    if channels_last:
+        model = model.to(device=device, memory_format=torch.channels_last)
+    else:
+        model.to(device)
 
     # 4. Criterion with train-only pos_weight
     if args.task == "referable":
@@ -590,10 +845,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     epochs_no_improve = 0
 
     # 6. Auto-resume from last.pt if requested
-    last_pt_path = ckpt_dir / "last.pt"
-    if args.resume and last_pt_path.exists():
-        print(f"Loading checkpoint for resume: {last_pt_path}")
-        ckpt = load_checkpoint(last_pt_path, map_location="cpu")
+    if resumed_ckpt is not None:
+        ckpt = resumed_ckpt
         model.load_state_dict(ckpt["model_state_dict"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         scheduler.load_state_dict(ckpt["scheduler_state_dict"])
@@ -625,28 +878,61 @@ def main(argv: Optional[list[str]] = None) -> None:
         curr_lr = optimizer.param_groups[0]["lr"]
         print(f"\n--- Epoch {epoch}/{epochs} (lr: {curr_lr:.2e}) ---")
 
-        train_loss, epoch_time, img_per_sec = train_one_epoch(
-            model=model,
-            loader=train_loader,
-            criterion=criterion,
-            optimizer=optimizer,
-            scaler=scaler,
-            device=device,
-            use_amp=use_amp,
-            task=args.task,
-            max_batches=args.max_batches,
-        )
+        while True:
+            try:
+                train_loss, epoch_time, img_per_sec = train_one_epoch(
+                    model=model,
+                    loader=train_loader,
+                    criterion=criterion,
+                    optimizer=optimizer,
+                    scaler=scaler,
+                    device=device,
+                    use_amp=use_amp,
+                    task=args.task,
+                    max_batches=args.max_batches,
+                    accum_steps=accum_steps,
+                    channels_last=channels_last,
+                    distill_alpha=distill_alpha,
+                    distill_T=distill_T,
+                )
 
-        val_metrics = evaluate(
-            model=model,
-            loader=val_loader,
-            criterion=criterion,
-            device=device,
-            use_amp=use_amp,
-            task=args.task,
-            target_specificity=float(cfg.evaluation.target_specificity),
-            max_batches=args.max_batches,
-        )
+                val_metrics = evaluate(
+                    model=model,
+                    loader=val_loader,
+                    criterion=criterion,
+                    device=device,
+                    use_amp=use_amp,
+                    task=args.task,
+                    target_specificity=float(cfg.evaluation.target_specificity),
+                    max_batches=args.max_batches,
+                    channels_last=channels_last,
+                )
+                break
+            except RuntimeError as exc:
+                if oom_fallback and is_cuda_oom(exc) and micro_batch_size > 1:
+                    new_micro_batch = max(1, micro_batch_size // 2)
+                    new_accum = max(1, int(round(effective_batch_size / float(new_micro_batch))))
+                    print(
+                        f"[OOM FALLBACK] Out of memory at micro-batch={micro_batch_size} "
+                        f"(accum_steps={accum_steps}). Reducing micro-batch -> {new_micro_batch} "
+                        f"with accum_steps={new_accum} (effective batch={new_micro_batch * new_accum}) "
+                        f"and retrying epoch {epoch}."
+                    )
+                    micro_batch_size = new_micro_batch
+                    accum_steps = new_accum
+                    optimizer.zero_grad(set_to_none=True)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    train_loader, val_loader = build_train_val_loaders(
+                        train_dataset=train_dataset,
+                        val_dataset=val_dataset,
+                        batch_size=micro_batch_size,
+                        num_workers=num_workers,
+                        device=device,
+                        seed=seed + epoch,
+                    )
+                else:
+                    raise
 
         val_auc = val_metrics["val_auc"]
         val_loss = val_metrics["val_loss"]
@@ -698,17 +984,30 @@ def main(argv: Optional[list[str]] = None) -> None:
         }
 
         ablation_meta = {
+            "backbone": timm_name,
             "cache_tag": active_cache_tag,
             "image_size": int(cfg.image.size),
             "apply_clahe": bool(cfg.image.apply_clahe),
             "sources": norm_sources,
             "aug_colour": colour_on,
             "aug_robust": robust_on,
+            "channels_last": channels_last,
+            "accum_steps": accum_steps,
+            "micro_batch_size": micro_batch_size,
+            "effective_batch_size": micro_batch_size * accum_steps,
+            "oom_fallback": oom_fallback,
+            "distill": {
+                "enabled": distill_logits_path is not None,
+                "logits": distill_logits_path,
+                "alpha": distill_alpha,
+                "T": distill_T,
+            },
             "val_selection_dataset": "eyepacs_val",
         }
 
         ckpt_state = {
             "epoch": epoch,
+            "model": timm_name,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
@@ -717,6 +1016,8 @@ def main(argv: Optional[list[str]] = None) -> None:
             "best_epoch": best_epoch,
             "best_threshold": best_threshold,
             "epochs_no_improve": epochs_no_improve,
+            "micro_batch_size": micro_batch_size,
+            "accum_steps": accum_steps,
             "rng_states": rng_states,
             "config": OmegaConf.to_container(cfg, resolve=True),
             "task": args.task,

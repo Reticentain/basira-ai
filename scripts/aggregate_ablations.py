@@ -45,6 +45,12 @@ if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 from basira.config import apply_overrides, load_config
+from basira.models.backbone import (
+    count_parameters,
+    estimate_onnx_size_bytes,
+    estimate_onnx_size_mb,
+    resolve_timm_backbone_name,
+)
 
 CANONICAL_TEST_DATASETS = [
     "eyepacs_test",
@@ -176,6 +182,104 @@ def extract_val_metrics(res: dict[str, Any]) -> tuple[float, float]:
     return val_auc, val_sens
 
 
+_PARAM_COUNT_CACHE: dict[str, Optional[int]] = {}
+
+
+def _infer_param_count_from_backbone(backbone: Optional[str]) -> Optional[int]:
+    """Compute parameter count for a timm backbone lazily (cached per backbone name)."""
+    if not backbone or backbone == "unknown":
+        return None
+    timm_name = resolve_timm_backbone_name(backbone)
+    if timm_name in _PARAM_COUNT_CACHE:
+        return _PARAM_COUNT_CACHE[timm_name]
+    try:
+        import timm
+        m = timm.create_model(timm_name, pretrained=False, num_classes=1)
+        n_p = count_parameters(m)
+    except Exception:
+        n_p = None
+    _PARAM_COUNT_CACHE[timm_name] = n_p
+    return n_p
+
+
+def extract_model_metadata(res: dict[str, Any]) -> dict[str, Any]:
+    """
+    Extract backbone, input size, distillation settings, parameter count,
+    and ONNX-estimated size (params * bytes) from a run's results.json payload.
+    """
+    ablation = res.get("ablation", {}) if isinstance(res.get("ablation"), dict) else {}
+    cfg_blob = res.get("config", {}) if isinstance(res.get("config"), dict) else {}
+
+    raw_backbone = (
+        res.get("backbone")
+        or res.get("model")
+        or ablation.get("backbone")
+        or cfg_blob.get("model", {}).get("backbone")
+    )
+    backbone = resolve_timm_backbone_name(raw_backbone) if raw_backbone else "unknown"
+
+    raw_size = (
+        res.get("input_size")
+        or ablation.get("image_size")
+        or cfg_blob.get("image", {}).get("size")
+    )
+    input_size = int(raw_size) if raw_size is not None else None
+
+    distill_raw = (
+        res.get("distill")
+        or ablation.get("distill")
+        or cfg_blob.get("train", {}).get("distill")
+    )
+    if isinstance(distill_raw, dict):
+        logits_val = distill_raw.get("logits")
+        enabled = bool(
+            distill_raw.get("enabled")
+            or (logits_val is not None and str(logits_val).strip() not in ("", "none", "null"))
+        )
+        alpha_val = distill_raw.get("alpha", 0.5)
+        t_val = distill_raw.get("T", 2.0)
+        distill_summary = f"on (a={alpha_val}, T={t_val})" if enabled else "off"
+        distill_info = {
+            "enabled": enabled,
+            "alpha": float(alpha_val) if enabled else None,
+            "T": float(t_val) if enabled else None,
+            "summary": distill_summary,
+        }
+    else:
+        distill_info = {"enabled": False, "alpha": None, "T": None, "summary": "off"}
+
+    raw_params = res.get("parameter_count") or res.get("num_parameters")
+    if raw_params is not None:
+        param_count: Optional[int] = int(raw_params)
+    else:
+        param_count = _infer_param_count_from_backbone(backbone)
+
+    raw_est_bytes = res.get("estimated_onnx_size_bytes")
+    raw_est_mb = res.get("estimated_onnx_size_mb")
+    if raw_est_bytes is not None:
+        est_bytes: Optional[int] = int(raw_est_bytes)
+        est_mb: Optional[float] = float(raw_est_mb) if raw_est_mb is not None else float(est_bytes / (1024.0 * 1024.0))
+    elif raw_est_mb is not None:
+        est_mb = float(raw_est_mb)
+        est_bytes = int(round(est_mb * 1024.0 * 1024.0))
+    elif param_count is not None:
+        est_bytes = estimate_onnx_size_bytes(param_count, bytes_per_param=4)
+        est_mb = estimate_onnx_size_mb(param_count, bytes_per_param=4)
+    else:
+        est_bytes = None
+        est_mb = None
+
+    return {
+        "backbone": backbone,
+        "input_size": input_size,
+        "distill": distill_info,
+        "distill_summary": distill_info["summary"],
+        "parameter_count": param_count,
+        "estimated_onnx_size_bytes": est_bytes,
+        "estimated_onnx_size_mb": est_mb,
+    }
+
+
 def aggregate_ablations_data(
     runs: list[str],
     runs_results: list[dict[str, Any]],
@@ -213,6 +317,7 @@ def aggregate_ablations_data(
             res.get("calibration", {}).get("operating_threshold", float("nan")),
         )
         operating_threshold = float(thresh_raw) if thresh_raw is not None else float("nan")
+        model_meta = extract_model_metadata(res)
 
         dsets_blob = res.get("datasets", {})
         test_metrics: dict[str, dict[str, float]] = {}
@@ -227,6 +332,13 @@ def aggregate_ablations_data(
         rows.append({
             "run_name": run_name,
             "label": label,
+            "backbone": model_meta["backbone"],
+            "input_size": model_meta["input_size"],
+            "distill": model_meta["distill"],
+            "distill_summary": model_meta["distill_summary"],
+            "parameter_count": model_meta["parameter_count"],
+            "estimated_onnx_size_bytes": model_meta["estimated_onnx_size_bytes"],
+            "estimated_onnx_size_mb": model_meta["estimated_onnx_size_mb"],
             "operating_threshold": operating_threshold,
             "val_selection_dataset": "eyepacs_val",
             "val_auc": val_auc,
@@ -285,8 +397,18 @@ def generate_ablations_markdown(agg_data: dict[str, Any]) -> str:
     target_datasets = agg_data.get("test_datasets", [])
     rows = agg_data.get("rows", [])
 
-    headers = ["Run", "Frozen Thresh", "eyepacs_val AUC", "eyepacs_val Sens@90Spec"]
-    alignments = [":---", ":---:", ":---:", ":---:"]
+    headers = [
+        "Run",
+        "Backbone",
+        "Input Size",
+        "Distill",
+        "Params",
+        "Est. ONNX Size (MB)",
+        "Frozen Thresh",
+        "eyepacs_val AUC",
+        "eyepacs_val Sens@90Spec",
+    ]
+    alignments = [":---", ":---", ":---:", ":---", "---:", "---:", ":---:", ":---:", ":---:"]
     for dname in target_datasets:
         headers.extend([f"{dname} AUC", f"{dname} Sens", f"{dname} Spec"])
         alignments.extend([":---:", ":---:", ":---:"])
@@ -301,8 +423,16 @@ def generate_ablations_markdown(agg_data: dict[str, Any]) -> str:
     ]
 
     for row in rows:
+        in_sz = f"{row['input_size']}x{row['input_size']}" if row.get("input_size") else "N/A"
+        params_str = f"{row['parameter_count']:,}" if row.get("parameter_count") is not None else "N/A"
+        onnx_mb_str = f"{row['estimated_onnx_size_mb']:.2f}" if row.get("estimated_onnx_size_mb") is not None else "N/A"
         cells = [
             f"`{row['label']}`",
+            f"`{row.get('backbone', 'unknown')}`",
+            in_sz,
+            row.get("distill_summary", "off"),
+            params_str,
+            onnx_mb_str,
             _fmt_float(row["operating_threshold"]),
             _fmt_float(row["val_auc"]),
             _fmt_float(row["val_sens_at_90spec"]),
@@ -321,6 +451,7 @@ def generate_ablations_markdown(agg_data: dict[str, Any]) -> str:
         "### Notes",
         "- All models and operating thresholds were selected exclusively on `eyepacs_val`.",
         "- Test-set `Sens` and `Spec` are reported at the frozen `eyepacs_val` operating threshold without test-set retuning.",
+        "- `Est. ONNX Size (MB)` estimates fp32 model parameter storage (`parameter_count * 4` bytes / 1024^2).",
     ])
     return "\n".join(lines) + "\n"
 
@@ -333,7 +464,19 @@ def generate_ablations_csv(agg_data: dict[str, Any]) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
 
-    header = ["run_name", "label", "operating_threshold", "eyepacs_val_auc", "eyepacs_val_sens_at_90spec"]
+    header = [
+        "run_name",
+        "label",
+        "backbone",
+        "input_size",
+        "distill",
+        "parameter_count",
+        "estimated_onnx_size_bytes",
+        "estimated_onnx_size_mb",
+        "operating_threshold",
+        "eyepacs_val_auc",
+        "eyepacs_val_sens_at_90spec",
+    ]
     for dname in target_datasets:
         header.extend([f"{dname}_auc", f"{dname}_sensitivity", f"{dname}_specificity"])
     writer.writerow(header)
@@ -342,6 +485,12 @@ def generate_ablations_csv(agg_data: dict[str, Any]) -> str:
         out_row: list[Any] = [
             row["run_name"],
             row["label"],
+            row.get("backbone", "unknown"),
+            row.get("input_size", ""),
+            row.get("distill_summary", "off"),
+            row.get("parameter_count", ""),
+            row.get("estimated_onnx_size_bytes", ""),
+            row.get("estimated_onnx_size_mb", ""),
             row["operating_threshold"],
             row["val_auc"],
             row["val_sens_at_90spec"],

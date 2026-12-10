@@ -102,11 +102,18 @@ training:
   use_amp: true                 # mixed-precision fp16 on GPU
   accumulation_steps: 1         # increase if GPU OOM
 
-# ── Training Augmentations (ablation flags) ─────────────────────────────────
+# ── Training Augmentations & Ablation Flags ─────────────────────────────────
 train:
+  channels_last: false          # opt-in NHWC memory format (default false preserves prior behavior)
+  accum_steps: 1                # >1 enables gradient accumulation while keeping effective batch = training.batch_size
+  oom_fallback: false           # opt-in auto micro-batch halving on CUDA OOM (default false)
   aug:
     colour: "off"               # "on" enables stronger ColorJitter + random colour cast
     robust: "off"               # "on" enables random Gaussian noise, blur, JPEG (p=0.3 each)
+  distill:
+    logits: null                # path to offline teacher logits file (CSV/JSON/PT)
+    alpha: 0.5                  # distillation loss weight (used only when logits is set)
+    T: 2.0                      # distillation temperature (used only when logits is set)
 
 # ── Evaluation ────────────────────────────────────────────────────────────────
 evaluation:

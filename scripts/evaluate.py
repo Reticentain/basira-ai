@@ -84,6 +84,12 @@ from basira.eval.metrics import (
     fraction_referable_per_grade,
     sensitivity_at_specificity,
 )
+from basira.models.backbone import (
+    count_parameters,
+    estimate_onnx_size_bytes,
+    estimate_onnx_size_mb,
+    resolve_timm_backbone_name,
+)
 
 
 
@@ -693,9 +699,33 @@ def main(argv: Optional[list[str]] = None) -> None:
     print("\n[3/3] Saving summary reports and publication figures...")
 
     # Save results.json
+    resolved_backbone = resolve_timm_backbone_name(
+        args.model
+        or ckpt_meta.get("model")
+        or ckpt_meta.get("ablation", {}).get("backbone")
+        or ckpt_meta.get("config", {}).get("model", {}).get("backbone")
+        or cfg.model.backbone
+    )
+    n_params = count_parameters(model)
+    est_bytes = estimate_onnx_size_bytes(n_params)
+    est_mb = estimate_onnx_size_mb(n_params)
+    ckpt_ablation = ckpt_meta.get("ablation", {}) if isinstance(ckpt_meta, dict) else {}
+    ckpt_distill = (
+        ckpt_ablation.get("distill")
+        or (ckpt_meta.get("config", {}).get("train", {}).get("distill") if isinstance(ckpt_meta, dict) else None)
+    )
+
     results_payload = {
         "run_name": run_name,
         "checkpoint": str(ckpt_path),
+        "model": resolved_backbone,
+        "backbone": resolved_backbone,
+        "input_size": int(cfg.image.size),
+        "parameter_count": n_params,
+        "estimated_onnx_size_bytes": est_bytes,
+        "estimated_onnx_size_mb": est_mb,
+        "distill": ckpt_distill,
+        "ablation": ckpt_ablation,
         "git_commit": get_current_git_commit(),
         "date": time.strftime("%Y-%m-%d %H:%M:%S"),
         "operating_threshold": float(val_thresh),

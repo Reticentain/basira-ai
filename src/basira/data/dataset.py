@@ -70,6 +70,8 @@ class CachedFundusDataset(Dataset):
         'grade'     -> multiclass int64 target (0 to 4)
     check_files : bool, default True
         If True, validates that all image cache files exist on construction.
+    teacher_logits : dict[str, float], optional
+        Optional mapping from image_id to teacher logit for offline distillation.
     """
 
     def __init__(
@@ -79,6 +81,7 @@ class CachedFundusDataset(Dataset):
         train: bool = True,
         task: str = "referable",
         check_files: bool = True,
+        teacher_logits: Optional[dict[str, float]] = None,
     ) -> None:
         super().__init__()
         if cfg is None:
@@ -86,6 +89,7 @@ class CachedFundusDataset(Dataset):
         self.cfg = cfg
         self.train = train
         self.task = task.lower().strip()
+        self.has_teacher_logits = teacher_logits is not None
 
         if self.task not in ("referable", "grade"):
             raise ValueError(f"Task must be 'referable' or 'grade', got '{self.task}'")
@@ -97,6 +101,7 @@ class CachedFundusDataset(Dataset):
         # 2. Extract image records and construct expected cache paths
         self.records: list[dict[str, Any]] = []
         missing_paths: list[pathlib.Path] = []
+        missing_logits: list[str] = []
 
         for idx, row in df.iterrows():
             iid = str(row["image_id"]).strip()
@@ -110,17 +115,32 @@ class CachedFundusDataset(Dataset):
             else:
                 label = grade
 
+            t_logit: Optional[float] = None
+            if teacher_logits is not None:
+                if iid in teacher_logits:
+                    t_logit = float(teacher_logits[iid])
+                else:
+                    missing_logits.append(iid)
+
             record = {
                 "image_id": iid,
                 "source": c_source,
                 "cache_path": cp,
                 "grade": grade,
                 "label": label,
+                "teacher_logit": t_logit,
             }
             self.records.append(record)
 
             if check_files and not cp.exists():
                 missing_paths.append(cp)
+
+        if teacher_logits is not None and missing_logits:
+            first_10 = ", ".join(missing_logits[:10])
+            raise KeyError(
+                f"CachedFundusDataset: {len(missing_logits)} training image(s) missing from teacher_logits "
+                f"(first {min(10, len(missing_logits))}: {first_10})."
+            )
 
         # 3. Fail immediately if any required cached files are missing
         if check_files and missing_paths:
@@ -178,7 +198,7 @@ class CachedFundusDataset(Dataset):
     def __len__(self) -> int:
         return len(self.records)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, ...]:
         rec = self.records[idx]
         img_path = rec["cache_path"]
 
@@ -191,5 +211,9 @@ class CachedFundusDataset(Dataset):
             label = torch.tensor(rec["label"], dtype=torch.float32)
         else:
             label = torch.tensor(rec["label"], dtype=torch.long)
+
+        if self.has_teacher_logits:
+            t_logit = torch.tensor(float(rec["teacher_logit"]), dtype=torch.float32)
+            return tensor, label, t_logit
 
         return tensor, label
