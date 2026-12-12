@@ -48,6 +48,53 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def resolve_checkpoint_and_size(
+    run_name: str,
+    ckpt_arg_str: str,
+    cfg: Any,
+    input_size_override: Optional[int] = None,
+) -> tuple[pathlib.Path, dict[str, Any], int]:
+    """Locate a run checkpoint, peek metadata, sync cache config, and resolve image size."""
+    ckpt_arg = pathlib.Path(ckpt_arg_str)
+    if ckpt_arg.exists():
+        ckpt_path = ckpt_arg
+    else:
+        candidates = [
+            pathlib.Path(cfg.output.checkpoints) / run_name / ckpt_arg_str,
+            _REPO_ROOT / "checkpoints" / run_name / ckpt_arg_str,
+        ]
+        ckpt_path = next((c for c in candidates if c.exists()), None)
+        if ckpt_path is None:
+            raise FileNotFoundError(f"Checkpoint '{ckpt_arg_str}' not found for run '{run_name}'.")
+
+    ckpt_meta = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if isinstance(ckpt_meta, dict):
+        ablation = ckpt_meta.get("ablation", {})
+        ckpt_cfg = ckpt_meta.get("config", {})
+        if ablation.get("cache_tag") and not getattr(cfg.output, "cache_tag", None):
+            cfg.output.cache_tag = str(ablation["cache_tag"])
+            sync_image_cfg_from_cache_tag(cfg)
+        elif isinstance(ckpt_cfg, dict) and ckpt_cfg.get("image"):
+            img_sec = ckpt_cfg["image"]
+            if img_sec.get("size") is not None:
+                cfg.image.size = int(img_sec["size"])
+            if img_sec.get("apply_clahe") is not None:
+                cfg.image.apply_clahe = bool(img_sec["apply_clahe"])
+
+    if input_size_override is not None:
+        img_size = int(input_size_override)
+    elif isinstance(ckpt_meta, dict):
+        img_size = int(
+            ckpt_meta.get("ablation", {}).get("image_size")
+            or ckpt_meta.get("config", {}).get("image", {}).get("size")
+            or cfg.image.size
+        )
+    else:
+        img_size = int(cfg.image.size)
+
+    return ckpt_path, ckpt_meta if isinstance(ckpt_meta, dict) else {}, img_size
+
+
 def main(argv: Optional[list[str]] = None) -> None:
     args = parse_args(argv)
     cfg = load_config()
@@ -56,25 +103,15 @@ def main(argv: Optional[list[str]] = None) -> None:
     sync_image_cfg_from_cache_tag(cfg)
 
     run_name = args.run_name.strip()
-    ckpt_arg = pathlib.Path(args.ckpt)
-    if ckpt_arg.exists():
-        ckpt_path = ckpt_arg
-    else:
-        candidates = [
-            pathlib.Path(cfg.output.checkpoints) / run_name / args.ckpt,
-            _REPO_ROOT / "checkpoints" / run_name / args.ckpt,
-        ]
-        ckpt_path = next((c for c in candidates if c.exists()), None)
-        if ckpt_path is None:
-            raise FileNotFoundError(f"Checkpoint '{args.ckpt}' not found for run '{run_name}'.")
+    ckpt_path, ckpt, img_size = resolve_checkpoint_and_size(
+        run_name=run_name,
+        ckpt_arg_str=args.ckpt,
+        cfg=cfg,
+        input_size_override=args.input_size,
+    )
 
     model, ckpt = build_and_load_model(
         ckpt_path, device=torch.device("cpu"), backbone_override=args.model, cfg=cfg
-    )
-    img_size = int(args.input_size) if args.input_size is not None else int(
-        ckpt.get("ablation", {}).get("image_size")
-        or ckpt.get("config", {}).get("image", {}).get("size")
-        or cfg.image.size
     )
 
     out_path = (
