@@ -58,6 +58,13 @@ def test_stage_by_stage_and_raw_preprocess_parity() -> None:
     )
 
     assert summary["n_images"] == 4
+    for r in summary["per_image"]:
+        print(
+            f"[{r['image']}] py_crop={r['py_crop_box']} js_crop={r['js_crop_box']} "
+            f"py_shape={r['py_cropped_shape']} js_shape={r['js_cropped_shape']} "
+            f"pad={r['py_padded_shape']} diffs={r['stage_diffs']}"
+        )
+
     for stage in ("border_crop", "pad", "resize", "clahe", "background_mask", "normalize"):
         assert stage in summary["stage_summary"]
         assert summary["stage_summary"][stage]["mean_abs_diff"] < 1e-3

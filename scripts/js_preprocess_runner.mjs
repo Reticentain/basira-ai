@@ -57,14 +57,14 @@ async function main() {
     const rawRgb = Uint8Array.from(Buffer.from(item.rgb_hex, "hex"));
     const srcMat = cv.matFromArray(h, w, cv.CV_8UC3, rawRgb);
 
-    let cropped = null, mask = null;
+    let cropped = null, mask = null, cropBox = null;
     let squared = null, squaredMask = null;
     const resized = new cv.Mat();
     const resizedMask = new cv.Mat();
     let enhanced = null;
 
     try {
-      ({ cropped, mask } = BasiraPreprocess.cropBlackBorders(cv, srcMat, tol));
+      ({ cropped, mask, cropBox } = BasiraPreprocess.cropBlackBorders(cv, srcMat, tol));
       const croppedHex = Buffer.from(cropped.data).toString("hex");
       const croppedH = cropped.rows;
       const croppedW = cropped.cols;
@@ -101,6 +101,7 @@ async function main() {
       const tensorHex = Buffer.from(tensorF32.buffer, tensorF32.byteOffset, tensorF32.byteLength).toString("hex");
 
       out.push({
+        crop_box: cropBox,
         cropped_shape: [croppedH, croppedW],
         cropped_hex: croppedHex,
         padded_size: paddedSize,

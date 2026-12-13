@@ -10,6 +10,7 @@
 *.pt
 *.pth
 *.onnx
+!app/model/*.onnx
 *.tflite
 *.pkl
 *.npy

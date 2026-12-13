@@ -98,14 +98,17 @@
       const rect = new cv.Rect(left, top, cw, ch);
       const roiImg = rgbMat.roi(rect);
       const roiMask = componentMask.roi(rect);
-      const cropped = roiImg.clone();
-      const retinaMask = roiMask.clone();
+      // OpenCV.js roi().clone() can preserve non-contiguous row stride; copyTo a fresh Mat guarantees contiguous .data
+      const cropped = new cv.Mat(ch, cw, rgbMat.type());
+      const retinaMask = new cv.Mat(ch, cw, componentMask.type());
+      roiImg.copyTo(cropped);
+      roiMask.copyTo(retinaMask);
 
       roiImg.delete();
       roiMask.delete();
       componentMask.delete();
 
-      return { cropped, mask: retinaMask };
+      return { cropped, mask: retinaMask, cropBox: [left, top, cw, ch] };
     } finally {
       gray.delete();
       blurred.delete();

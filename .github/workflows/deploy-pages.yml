@@ -26,8 +26,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Verify PWA static files
+        run: |
+          test -f app/index.html
+          test -f app/model/model_card.json
       - name: Setup Pages
         uses: actions/configure-pages@v5
+        with:
+          enablement: true
       - name: Upload app artifact
         uses: actions/upload-pages-artifact@v3
         with:

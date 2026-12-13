@@ -1,5 +1,5 @@
 /* Basira AI Offline PWA — Service Worker */
-const CACHE_NAME = "basira-pwa-v1";
+const CACHE_NAME = "basira-pwa-v2";
 
 const CORE_ASSETS = [
   "./",
@@ -21,20 +21,38 @@ const CORE_ASSETS = [
   "./icons/icon-512.png"
 ];
 
-const OPTIONAL_ASSETS = ["./model/model.onnx"];
+const OPTIONAL_ASSETS = [
+  "./model/b0_referable_augrobust_s42_fp16.onnx",
+  "./model/model.onnx"
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
       await cache.addAll(CORE_ASSETS);
-      for (const url of OPTIONAL_ASSETS) {
+      const urlsToTry = new Set(OPTIONAL_ASSETS);
+      try {
+        const cardResp = await fetch("./model/model_card.json");
+        if (cardResp.ok) {
+          const card = await cardResp.clone().json();
+          if (card?.model?.recommended_file) {
+            urlsToTry.add(`./model/${card.model.recommended_file}`);
+          }
+          if (card?.model?.app_model_path) {
+            urlsToTry.add(`./${card.model.app_model_path.replace(/^\.?\//, "")}`);
+          }
+        }
+      } catch (_err) {
+        // ignore card parse failure during SW install
+      }
+      for (const url of urlsToTry) {
         try {
           const resp = await fetch(url);
           if (resp.ok) {
             await cache.put(url, resp);
           }
         } catch (_err) {
-          // model.onnx may be added later; skip gracefully during install
+          // optional ONNX file may not exist yet; skip gracefully
         }
       }
       await self.skipWaiting();

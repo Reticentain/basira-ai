@@ -167,6 +167,32 @@ def compare_stage_by_stage(
     for name, raw_rgb, js_rec in zip(image_names, images_rgb, js_outputs):
         # 1. border_crop
         py_cropped, py_mask = crop_black_borders(raw_rgb, tol=tol)
+        # Compute Python crop box (x, y, w, h) matching crop_black_borders logic
+        ys_m, xs_m = np.where(py_mask > 0)
+        py_crop_box = (
+            [int(xs_m.min()), int(ys_m.min()), int(py_cropped.shape[1]), int(py_cropped.shape[0])]
+            if xs_m.size > 0
+            else [0, 0, int(raw_rgb.shape[1]), int(raw_rgb.shape[0])]
+        )
+        # Note: py_mask is already sliced to [top:bottom, left:right], so recover (left, top) via connectedComponents or raw comparison:
+        gray_p = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2GRAY)
+        bk = max(5, (min(raw_rgb.shape[:2]) // 100) * 2 + 1)
+        ok = max(15, (min(raw_rgb.shape[:2]) // 50) * 2 + 1)
+        bl_p = cv2.GaussianBlur(gray_p, (bk, bk), 0)
+        _, rm_p = cv2.threshold(bl_p, tol, 255, cv2.THRESH_BINARY)
+        cl_p = cv2.morphologyEx(rm_p, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ok, ok)))
+        nl_p, _, st_p, _ = cv2.connectedComponentsWithStats(cl_p, connectivity=8)
+        if nl_p >= 2:
+            fg_a = st_p[1:, cv2.CC_STAT_AREA]
+            ll = int(np.argmax(fg_a)) + 1
+            if int(fg_a[np.argmax(fg_a)]) >= 0.02 * raw_rgb.shape[0] * raw_rgb.shape[1]:
+                py_crop_box = [
+                    int(st_p[ll, cv2.CC_STAT_LEFT]),
+                    int(st_p[ll, cv2.CC_STAT_TOP]),
+                    int(st_p[ll, cv2.CC_STAT_WIDTH]),
+                    int(st_p[ll, cv2.CC_STAT_HEIGHT]),
+                ]
+
         js_ch, js_cw = js_rec["cropped_shape"]
         js_cropped = np.frombuffer(bytes.fromhex(js_rec["cropped_hex"]), dtype=np.uint8).reshape(js_ch, js_cw, 3)
         if py_cropped.shape == js_cropped.shape:
@@ -230,6 +256,20 @@ def compare_stage_by_stage(
         per_image.append({
             "image": name,
             "raw_shape": list(raw_rgb.shape[:2]),
+            "py_crop_box": py_crop_box,
+            "js_crop_box": js_rec.get("crop_box"),
+            "py_cropped_shape": list(py_cropped.shape[:2]),
+            "js_cropped_shape": [js_ch, js_cw],
+            "py_padded_shape": list(py_sq.shape[:2]),
+            "js_padded_shape": [ps, ps],
+            "stage_diffs": {
+                "border_crop": d_crop,
+                "pad": d_pad,
+                "resize": d_res,
+                "clahe": d_clahe,
+                "background_mask": d_mask,
+                "normalize": mean_t_diff,
+            },
             "mean_abs_tensor_diff": mean_t_diff,
             "max_abs_tensor_diff": max_t_diff,
             "fp16_logit_diff": logit_diff,
