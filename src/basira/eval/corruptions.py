@@ -33,6 +33,7 @@ CORRUPTION_TYPES = (
     "gaussian_noise",
     "jpeg_compression",
     "color_cast",
+    "downscale",
 )
 
 SEVERITY_LEVELS = (1, 2, 3, 4, 5)
@@ -86,6 +87,13 @@ CORRUPTION_SEVERITY_PARAMS: dict[str, dict[int, str]] = {
         3: "R*1.45, G*0.76, B*0.76",
         4: "R*1.70, G*0.64, B*0.64",
         5: "R*2.00, G*0.50, B*0.50",
+    },
+    "downscale": {
+        1: "scale=0.75",
+        2: "scale=0.50",
+        3: "scale=0.35",
+        4: "scale=0.25",
+        5: "scale=0.15",
     },
 }
 
@@ -189,6 +197,20 @@ def apply_color_cast(img_rgb: np.ndarray, severity: int) -> np.ndarray:
     return np.clip(shifted, 0, 255).astype(np.uint8)
 
 
+def apply_downscale(img_rgb: np.ndarray, severity: int) -> np.ndarray:
+    """Downscale with INTER_AREA then upsample back to original size with INTER_LINEAR (1 to 5)."""
+    factors = [1.0, 0.75, 0.50, 0.35, 0.25, 0.15]
+    f = factors[severity]
+    if f >= 1.0:
+        return img_rgb.copy()
+    h, w = img_rgb.shape[:2]
+    small_w = max(1, int(round(w * f)))
+    small_h = max(1, int(round(h * f)))
+    down = cv2.resize(img_rgb, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    up = cv2.resize(down, (w, h), interpolation=cv2.INTER_LINEAR)
+    return up
+
+
 def apply_corruption(
     img_rgb: np.ndarray,
     corruption_type: str,
@@ -239,6 +261,8 @@ def apply_corruption(
         corrupted = apply_jpeg_compression(img_rgb, severity)
     elif c_type in ("color_cast", "colour_cast"):
         corrupted = apply_color_cast(img_rgb, severity)
+    elif c_type == "downscale":
+        corrupted = apply_downscale(img_rgb, severity)
     else:
         raise ValueError(
             f"Unknown corruption type: '{corruption_type}'. Supported: {CORRUPTION_TYPES}"

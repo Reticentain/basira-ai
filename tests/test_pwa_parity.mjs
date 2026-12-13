@@ -145,6 +145,9 @@ function runOfflineAssetsAndUITests(cv) {
   assert.equal(BasiraI18n.STRINGS.ur.dir, "rtl");
   assert.ok(BasiraI18n.STRINGS.en.disclaimerText.toLowerCase().includes("not a medical device"));
   assert.ok(BasiraI18n.STRINGS.ur.retakeTitle.length > 0);
+  assert.equal(BasiraI18n.STRINGS.en.notRetinalTitle, "Not a retinal image");
+  assert.ok(BasiraI18n.STRINGS.ur.notRetinalTitle.length > 0);
+  assert.ok(html.includes('id="latencyDetails"'), "Missing collapsible latency details element");
 
   // 2. Test JS Stage-1 preprocessing + normalization + Quality Gate on 20 synthetic images
   const size = 256;
@@ -202,7 +205,38 @@ function runOfflineAssetsAndUITests(cv) {
   assert.equal(BasiraQualityGate.evaluateQualityGate(cleanMetrics[0], mockGateCfg).rejected, false);
   assert.equal(BasiraQualityGate.evaluateQualityGate(noisyQm, mockGateCfg).rejected, true);
 
-  console.log("[PASS] Offline PWA assets, EN/UR RTL i18n, Stage-1 OpenCV.js preprocessing, and 5% Quality Gate checks passed (20 synthetic images).");
+  // Separate RetinalImageCheck parity check
+  const mockRetinalCfg = {
+    is_fitted: true,
+    message: "Not a retinal image",
+    bounds: {
+      fill_min: 0.35,
+      fill_max: 0.90,
+      rg_min: 1.05,
+      rg_max: 3.0,
+      rb_min: 1.10,
+      rb_max: 5.0,
+      min_brightness: 15.0,
+      min_corner_black: 0.50,
+    },
+  };
+  const retinalOk = BasiraQualityGate.evaluateRetinalCheck(cleanMetrics[0], mockRetinalCfg);
+  assert.equal(retinalOk.rejected, false, "Synthetic fundus should pass RetinalImageCheck");
+
+  // Flat grey & flat black non-retinal images must be rejected with "Not a retinal image"
+  const flatGrey = new Uint8Array(size * size * 3).fill(128);
+  const flatGreyQm = BasiraQualityGate.computeImageQualityMetrics(cv, flatGrey, size, true);
+  const flatGreyRes = BasiraQualityGate.evaluateRetinalCheck(flatGreyQm, mockRetinalCfg);
+  assert.equal(flatGreyRes.rejected, true);
+  assert.equal(flatGreyRes.message, "Not a retinal image");
+
+  const flatBlack = new Uint8Array(size * size * 3).fill(0);
+  const flatBlackQm = BasiraQualityGate.computeImageQualityMetrics(cv, flatBlack, size, true);
+  const flatBlackRes = BasiraQualityGate.evaluateRetinalCheck(flatBlackQm, mockRetinalCfg);
+  assert.equal(flatBlackRes.rejected, true);
+  assert.equal(flatBlackRes.message, "Not a retinal image");
+
+  console.log("[PASS] Offline PWA assets, EN/UR RTL i18n, Stage-1 OpenCV.js preprocessing, 5% Quality Gate, and RetinalImageCheck checks passed (20 synthetic images).");
 }
 
 async function runRealDataParityAndAuc(cv, args) {

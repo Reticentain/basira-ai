@@ -104,10 +104,19 @@
         mean_brightness: 0.0,
         contrast: 0.0,
         retina_fill_fraction: 0.0,
+        corner_black_fraction: 1.0,
+        mean_r: 0.0,
+        mean_g: 0.0,
+        mean_b: 0.0,
+        rg_ratio: 1.0,
+        rb_ratio: 1.0,
       };
     }
 
     let rgbSum = 0.0;
+    let rSum = 0.0;
+    let gSum = 0.0;
+    let bSum = 0.0;
     const luminances = new Float64Array(retinaPixelCount);
     const gData = new Float64Array(totalPixels);
     let pIdx = 0;
@@ -121,6 +130,9 @@
       gData[i] = g;
       if (retinaMask[i]) {
         rgbSum += r + g + bl;
+        rSum += r;
+        gSum += g;
+        bSum += bl;
         const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
         luminances[pIdx++] = lum;
         lumSum += lum;
@@ -191,12 +203,45 @@
       const mad = medianFloat64(absDev);
       const noiseSigma = (mad / 0.67448975) / 6.0;
 
+      const meanR = rSum / retinaPixelCount;
+      const meanG = gSum / retinaPixelCount;
+      const meanB = bSum / retinaPixelCount;
+      const rgRatio = meanR / (meanG + 1e-6);
+      const rbRatio = meanR / (meanB + 1e-6);
+
+      const ck = Math.max(4, Math.floor(size / 16));
+      let cornerBlackCount = 0;
+      const cornerTotal = 4 * ck * ck;
+      for (let cy = 0; cy < ck; cy++) {
+        for (let cx = 0; cx < ck; cx++) {
+          const coords = [
+            cy * size + cx,
+            cy * size + (size - ck + cx),
+            (size - ck + cy) * size + cx,
+            (size - ck + cy) * size + (size - ck + cx),
+          ];
+          for (let k = 0; k < 4; k++) {
+            const p = coords[k] * 3;
+            if (rgbUint8[p] === 0 && rgbUint8[p + 1] === 0 && rgbUint8[p + 2] === 0) {
+              cornerBlackCount++;
+            }
+          }
+        }
+      }
+      const cornerBlackFraction = cornerTotal > 0 ? cornerBlackCount / cornerTotal : 1.0;
+
       return {
         sharpness,
         noise_sigma: noiseSigma,
         mean_brightness: meanBrightness,
         contrast,
         retina_fill_fraction: fillFraction,
+        corner_black_fraction: cornerBlackFraction,
+        mean_r: meanR,
+        mean_g: meanG,
+        mean_b: meanB,
+        rg_ratio: rgRatio,
+        rb_ratio: rbRatio,
       };
     } finally {
       maskMat.delete();
@@ -255,9 +300,45 @@
     };
   }
 
+  /**
+   * Evaluate separate non-retinal image check (RetinalImageCheck from model_card.json).
+   */
+  function evaluateRetinalCheck(metrics, retinalCheckCfg) {
+    if (!retinalCheckCfg || !retinalCheckCfg.is_fitted || !retinalCheckCfg.bounds) {
+      return {
+        available: false,
+        rejected: false,
+        message: "Not a retinal image",
+        reasons: [],
+      };
+    }
+
+    const b = retinalCheckCfg.bounds;
+    const reasons = [];
+    const fill = Number(metrics.retina_fill_fraction ?? 0.0);
+    const bright = Number(metrics.mean_brightness ?? 0.0);
+    const rg = Number(metrics.rg_ratio ?? 1.0);
+    const rb = Number(metrics.rb_ratio ?? 1.0);
+    const cornerBlk = Number(metrics.corner_black_fraction ?? 1.0);
+
+    if (fill < b.fill_min || fill > b.fill_max) reasons.push("retina_fill_fraction");
+    if (bright < b.min_brightness) reasons.push("mean_brightness");
+    if (rg < b.rg_min || rg > b.rg_max) reasons.push("rg_ratio");
+    if (rb < b.rb_min || rb > b.rb_max) reasons.push("rb_ratio");
+    if (cornerBlk < b.min_corner_black) reasons.push("corner_black_fraction");
+
+    return {
+      available: true,
+      rejected: reasons.length > 0,
+      message: retinalCheckCfg.message || "Not a retinal image",
+      reasons,
+    };
+  }
+
   return {
     binaryFillHoles,
     computeImageQualityMetrics,
     evaluateQualityGate,
+    evaluateRetinalCheck,
   };
 });

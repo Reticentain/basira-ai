@@ -29,6 +29,9 @@
       retakeTitle: "Please retake the photo",
       retakeBody:
         "Image quality did not pass the 5% quality gate. No screening result can be shown.",
+      notRetinalTitle: "Not a retinal image",
+      notRetinalBody:
+        "This image does not appear to be a retinal fundus photograph. No screening result can be shown.",
       resultRefer: "Refer",
       resultNoRefer: "No referral",
       riskLabel: "Referable DR Risk",
@@ -44,6 +47,16 @@
       reasonContrast: "Low retinal contrast",
       reasonFraming: "Incomplete retina framing",
       reasonComposite: "Overall image quality below threshold",
+      reasonFill: "Retina disc fill out of expected range",
+      reasonColorRg: "Red/green color balance does not match fundus",
+      reasonColorRb: "Red/blue color balance does not match fundus",
+      reasonCornerBlack: "Corners are not masked/dark like a fundus disc",
+      reasonDark: "Image is too dark / blank",
+      latencySummary: "Timing details",
+      latencyTotal: "Total",
+      latencyPreprocess: "Preprocessing",
+      latencyQualityGate: "Quality gate",
+      latencyInference: "Inference",
       camToggle: "Show feature activation map (CAM)",
       disclaimerTitle: "Important Notice",
       disclaimerText:
@@ -65,6 +78,9 @@
       retakeTitle: "براہِ کرم تصویر دوبارہ لیں",
       retakeBody:
         "تصویر کا معیار مطلوبہ معیار (5% گیٹ) پر پورا نہیں اترا، اس لیے نتیجہ نہیں دکھایا جا سکتا۔",
+      notRetinalTitle: "یہ ریٹینا کی تصویر نہیں ہے",
+      notRetinalBody:
+        "یہ تصویر ریٹینا فنڈس فوٹو معلوم نہیں ہوتی، اس لیے اسکریننگ کا نتیجہ نہیں دکھایا جا سکتا۔",
       resultRefer: "ریفر کریں",
       resultNoRefer: "ریفرل کی ضرورت نہیں",
       riskLabel: "ریفر ایبل خطرہ",
@@ -80,6 +96,16 @@
       reasonContrast: "ریٹینا کا کنٹراسٹ کم ہے",
       reasonFraming: "ریٹینا مکمل طور پر فریم میں نہیں",
       reasonComposite: "مجموعی معیار مقررہ حد سے کم ہے",
+      reasonFill: "ریٹینا ڈسک کا رقبہ متوقع حد سے باہر ہے",
+      reasonColorRg: "سرخ/سبز رنگ کا توازن فنڈس کے مطابق نہیں",
+      reasonColorRb: "سرخ/نیلا رنگ کا توازن فنڈس کے مطابق نہیں",
+      reasonCornerBlack: "کونے فنڈس تصویر کی طرح سیاہ نہیں ہیں",
+      reasonDark: "تصویر بہت تاریک یا خالی ہے",
+      latencySummary: "وقت کی تفصیل",
+      latencyTotal: "کل وقت",
+      latencyPreprocess: "پری پروسیسنگ",
+      latencyQualityGate: "کوالٹی گیٹ",
+      latencyInference: "ماڈل انفرنس",
       camToggle: "فیچر ایکٹیویشن نقشہ (CAM) دکھائیں",
       disclaimerTitle: "اہم انتباہ",
       disclaimerText:

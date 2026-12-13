@@ -190,6 +190,14 @@ See [`data/README.md`](data/README.md) for exact download commands and access-re
 
 ---
 
+## Offline PWA & Latency Target
+
+- The offline screening app in `app/` measures end-to-end latency (`preprocessing`, `quality gate`, `inference`, and `total` ms) using `performance.now()` and displays it in a collapsible timing details line (and logs to the browser console).
+- **Target:** about **3 seconds** per image on a target mid-range smartphone.
+- **Note:** Desktop / laptop numbers from `tests/latency_benchmark.mjs` or `scripts/benchmark_onnx_cpu.py` are **not phone numbers** — always report real-device phone timings separately.
+
+---
+
 ## Privacy and Ethics
 
 - No patient data is committed or uploaded to any cloud AI service.

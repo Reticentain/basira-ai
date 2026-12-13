@@ -97,6 +97,7 @@ def compute_image_quality_metrics(
             "mean_brightness": 0.0,
             "contrast": 0.0,
             "retina_fill_fraction": 0.0,
+            "corner_black_fraction": 1.0,
             "mean_r": 0.0,
             "mean_g": 0.0,
             "mean_b": 0.0,
@@ -140,12 +141,23 @@ def compute_image_quality_metrics(
     rb_ratio = float(mean_r / (mean_b + 1e-6))
     gb_ratio = float(mean_g / (mean_b + 1e-6))
 
+    # 7. Corner blackness fraction (circular fundus discs have zeroed corners)
+    ck = max(4, min(h, w) // 16)
+    corners = np.concatenate([
+        img_rgb[:ck, :ck].reshape(-1, 3),
+        img_rgb[:ck, w - ck :].reshape(-1, 3),
+        img_rgb[h - ck :, :ck].reshape(-1, 3),
+        img_rgb[h - ck :, w - ck :].reshape(-1, 3),
+    ], axis=0)
+    corner_black_fraction = float(np.mean(~np.any(corners > 0, axis=-1)))
+
     return {
         "sharpness": sharpness,
         "noise_sigma": noise_sigma,
         "mean_brightness": mean_brightness,
         "contrast": contrast,
         "retina_fill_fraction": fill_fraction,
+        "corner_black_fraction": corner_black_fraction,
         "mean_r": mean_r,
         "mean_g": mean_g,
         "mean_b": mean_b,
@@ -403,3 +415,104 @@ class QualityGate:
         gate.stats = data.get("stats", {})
         gate.is_fitted = data.get("is_fitted", False)
         return gate
+
+
+class RetinalImageCheck:
+    """
+    Separate non-retinal image check (fitted strictly on eyepacs_val only).
+    Distinguishes fundus discs from arbitrary non-retinal photos, gradients, text,
+    noise, or flat frames without modifying QualityGate thresholds.
+    """
+
+    def __init__(self) -> None:
+        self.bounds: dict[str, float] = {}
+        self.is_fitted: bool = False
+
+    def fit(self, val_df: pd.DataFrame) -> RetinalImageCheck:
+        """Fit retinal domain bounds strictly on eyepacs_val metrics."""
+        fill = val_df["retina_fill_fraction"].values
+        rg = val_df["rg_ratio"].values
+        rb = val_df["rb_ratio"].values
+        bright = val_df["mean_brightness"].values
+
+        fill_lo = max(0.25, float(np.percentile(fill, 0.5)) * 0.90)
+        fill_hi = min(0.94, float(np.percentile(fill, 99.5)) * 1.05)
+        if fill_hi <= fill_lo:
+            fill_hi = 0.94
+
+        rg_lo = max(1.02, float(np.percentile(rg, 0.5)) * 0.95)
+        rg_hi = float(np.percentile(rg, 99.5)) * 1.05
+        rb_lo = max(1.05, float(np.percentile(rb, 0.5)) * 0.95)
+        rb_hi = float(np.percentile(rb, 99.5)) * 1.05
+        min_bright = max(5.0, float(np.percentile(bright, 0.5)) * 0.50)
+
+        if "corner_black_fraction" in val_df.columns:
+            min_corner = max(0.40, min(0.85, float(np.percentile(val_df["corner_black_fraction"].values, 0.5)) * 0.85))
+        else:
+            min_corner = 0.50
+
+        self.bounds = {
+            "fill_min": fill_lo,
+            "fill_max": fill_hi,
+            "rg_min": rg_lo,
+            "rg_max": rg_hi,
+            "rb_min": rb_lo,
+            "rb_max": rb_hi,
+            "min_brightness": min_bright,
+            "min_corner_black": min_corner,
+        }
+        self.is_fitted = True
+        return self
+
+    def check_single(self, metrics: dict[str, float]) -> dict[str, Any]:
+        """Return non-retinal check decision for a single image's quality metrics."""
+        if not self.is_fitted:
+            raise RuntimeError("RetinalImageCheck must be fit on eyepacs_val before checking images.")
+
+        b = self.bounds
+        reasons: list[str] = []
+        fill = float(metrics.get("retina_fill_fraction", 0.0))
+        bright = float(metrics.get("mean_brightness", 0.0))
+        rg = float(metrics.get("rg_ratio", 1.0))
+        rb = float(metrics.get("rb_ratio", 1.0))
+        corner_blk = float(metrics.get("corner_black_fraction", 1.0))
+
+        if fill < b["fill_min"] or fill > b["fill_max"]:
+            reasons.append("retina_fill_fraction")
+        if bright < b["min_brightness"]:
+            reasons.append("mean_brightness")
+        if rg < b["rg_min"] or rg > b["rg_max"]:
+            reasons.append("rg_ratio")
+        if rb < b["rb_min"] or rb > b["rb_max"]:
+            reasons.append("rb_ratio")
+        if corner_blk < b["min_corner_black"]:
+            reasons.append("corner_black_fraction")
+
+        rejected = len(reasons) > 0
+        return {
+            "is_retinal": not rejected,
+            "rejected": rejected,
+            "message": "Not a retinal image" if rejected else "Retinal image OK",
+            "reasons": reasons,
+        }
+
+    def predict(self, df_metrics: pd.DataFrame) -> np.ndarray:
+        """Return boolean array (True = rejected / Not a retinal image)."""
+        return np.array(
+            [self.check_single(row.to_dict())["rejected"] for _, row in df_metrics.iterrows()],
+            dtype=bool,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bounds": dict(self.bounds),
+            "is_fitted": self.is_fitted,
+            "message": "Not a retinal image",
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RetinalImageCheck:
+        obj = cls()
+        obj.bounds = dict(data.get("bounds", {}))
+        obj.is_fitted = bool(data.get("is_fitted", False))
+        return obj

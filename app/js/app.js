@@ -49,6 +49,7 @@
     el("analyzingText").textContent = s.analyzing;
     el("retakeTitle").textContent = s.retakeTitle;
     el("retakeBody").textContent = s.retakeBody;
+    el("latencySummary").textContent = s.latencySummary;
     el("riskLabel").textContent = s.riskLabel;
     el("thresholdLabel").textContent = s.thresholdLabel;
     el("lblSharpness").textContent = s.sharpness;
@@ -146,9 +147,30 @@
     el("valBrightness").textContent = res.quality.metrics.mean_brightness.toFixed(1);
     el("valNoise").textContent = res.quality.metrics.noise_sigma.toFixed(2);
 
-    if (res.quality.rejected) {
+    if (res.nonRetinal) {
       el("retakeBox").classList.remove("hidden");
       el("screeningBox").classList.add("hidden");
+      el("retakeTitle").textContent = s.notRetinalTitle;
+      el("retakeBody").textContent = s.notRetinalBody;
+      const retinalReasonMap = {
+        retina_fill_fraction: s.reasonFill,
+        mean_brightness: s.reasonDark,
+        rg_ratio: s.reasonColorRg,
+        rb_ratio: s.reasonColorRb,
+        corner_black_fraction: s.reasonCornerBlack,
+      };
+      const list = el("retakeReasons");
+      list.innerHTML = "";
+      for (const r of res.retinalCheck.reasons) {
+        const li = document.createElement("li");
+        li.textContent = retinalReasonMap[r] || r;
+        list.appendChild(li);
+      }
+    } else if (res.quality.rejected) {
+      el("retakeBox").classList.remove("hidden");
+      el("screeningBox").classList.add("hidden");
+      el("retakeTitle").textContent = s.retakeTitle;
+      el("retakeBody").textContent = s.retakeBody;
       const reasonMap = {
         noise: s.reasonNoise,
         blur: s.reasonBlur,
@@ -181,6 +203,18 @@
         el("camRow").classList.add("hidden");
       }
     }
+
+    if (res.timing) {
+      const t = res.timing;
+      el("latencyDetails").classList.remove("hidden");
+      el("latencyText").textContent =
+        `${s.latencyTotal}: ${t.totalMs.toFixed(1)} ms (` +
+        `${s.latencyPreprocess}: ${t.preprocessMs.toFixed(1)} ms, ` +
+        `${s.latencyQualityGate}: ${t.qualityGateMs.toFixed(1)} ms, ` +
+        `${s.latencyInference}: ${t.inferenceMs.toFixed(1)} ms)`;
+    } else {
+      el("latencyDetails").classList.add("hidden");
+    }
   }
 
   async function decodeImageFileToRgba(file) {
@@ -203,6 +237,7 @@
     el("camToggle").checked = false;
 
     try {
+      const tStart = performance.now();
       const raw = await decodeImageFileToRgba(file);
       const card = state.modelCard;
       const size = card.input.size || 256;
@@ -226,24 +261,67 @@
 
       state.lastPreprocessedRgb = rgbPreprocessed;
       drawRgbToCanvas(rgbPreprocessed, size, null);
+      const tPrepEnd = performance.now();
+      const preprocessMs = tPrepEnd - tStart;
 
-      // Quality Gate (5% tier from model_card.json)
+      // Retinal check & Quality Gate (5% tier from model_card.json)
+      const tGateStart = performance.now();
       const qMetrics = window.BasiraQualityGate.computeImageQualityMetrics(
         state.cv,
         rgbPreprocessed,
         size,
         true
       );
+      const retinalCheck = window.BasiraQualityGate.evaluateRetinalCheck(
+        qMetrics,
+        card.retinal_check
+      );
       const qGate = window.BasiraQualityGate.evaluateQualityGate(qMetrics, card.quality_gate);
+      const tGateEnd = performance.now();
+      const qualityGateMs = tGateEnd - tGateStart;
+
+      if (retinalCheck.rejected) {
+        state.lastFeatures = null;
+        state.lastFeatureShape = null;
+        const timing = {
+          preprocessMs,
+          qualityGateMs,
+          inferenceMs: 0,
+          totalMs: performance.now() - tStart,
+        };
+        console.log("[Basira Latency]", timing);
+        renderResult({
+          quality: qGate,
+          retinalCheck,
+          nonRetinal: true,
+          rejected: true,
+          timing,
+        });
+        return;
+      }
 
       if (qGate.rejected) {
         state.lastFeatures = null;
         state.lastFeatureShape = null;
-        renderResult({ quality: qGate, rejected: true });
+        const timing = {
+          preprocessMs,
+          qualityGateMs,
+          inferenceMs: 0,
+          totalMs: performance.now() - tStart,
+        };
+        console.log("[Basira Latency]", timing);
+        renderResult({
+          quality: qGate,
+          retinalCheck,
+          nonRetinal: false,
+          rejected: true,
+          timing,
+        });
         return;
       }
 
-      // Stage 2: Normalize to NCHW float32 tensor
+      // Stage 2: Normalize to NCHW float32 tensor & run inference
+      const tInfStart = performance.now();
       const tensorData = window.BasiraPreprocess.toTensorAndNormalize(
         rgbPreprocessed,
         size,
@@ -270,13 +348,25 @@
       const riskProb = sigmoid(cal.slope * rawLogit + cal.intercept);
       const threshold = Number(cal.operating_threshold);
       const refer = riskProb >= threshold;
+      const tInfEnd = performance.now();
+
+      const timing = {
+        preprocessMs,
+        qualityGateMs,
+        inferenceMs: tInfEnd - tInfStart,
+        totalMs: performance.now() - tStart,
+      };
+      console.log("[Basira Latency]", timing);
 
       renderResult({
         quality: qGate,
+        retinalCheck,
+        nonRetinal: false,
         rawLogit,
         riskProb,
         threshold,
         refer,
+        timing,
       });
     } finally {
       el("loadingCard").classList.add("hidden");

@@ -281,6 +281,35 @@ class TestCorruptions:
             for s in range(len(rg_ratios) - 1):
                 assert rg_ratios[s] < rg_ratios[s + 1], f"Color cast R/G ratio not strictly increasing: {rg_ratios}"
 
+        elif c_type == "downscale":
+            # Sharpness (high-frequency Laplacian variance) must strictly decrease as scale drops
+            sharpnesses = [compute_image_quality_metrics(c)["sharpness"] for c in corrupted_series]
+            for s in range(len(sharpnesses) - 1):
+                assert sharpnesses[s] > sharpnesses[s + 1], f"Downscale sharpness not strictly decreasing: {sharpnesses}"
+
+    def test_downscale_near_identity_and_reduces_high_freq_energy(self):
+        """Severity 0/1 must be near-identity; severity 5 must sharply reduce high-frequency energy."""
+        img = create_synthetic_fundus_image(h=256, w=256, with_patterns=True)
+
+        out0 = apply_corruption(img, "downscale", severity=0, keep_background_zeroed=True)
+        out1 = apply_corruption(img, "downscale", severity=1, keep_background_zeroed=True)
+        out5 = apply_corruption(img, "downscale", severity=5, keep_background_zeroed=True)
+
+        assert np.array_equal(out0, img)
+        mae_sev1 = float(np.mean(np.abs(out1.astype(np.float32) - img.astype(np.float32))))
+        mae_sev5 = float(np.mean(np.abs(out5.astype(np.float32) - img.astype(np.float32))))
+        assert mae_sev1 < 6.0, f"Expected severity 1 downscale to be near-identity, got MAE={mae_sev1}"
+        assert mae_sev5 > mae_sev1
+
+        def high_freq_energy(arr: np.ndarray) -> float:
+            g = arr[:, :, 1].astype(np.float64)
+            lap = cv2.Laplacian(g, cv2.CV_64F, ksize=3)
+            return float(np.mean(lap ** 2))
+
+        e0 = high_freq_energy(img)
+        e5 = high_freq_energy(out5)
+        assert e5 < e0 * 0.25, f"Expected severity 5 downscale to cut high-freq energy: e0={e0:.1f}, e5={e5:.1f}"
+
     def test_background_pixels_strictly_zero(self):
         """Background pixels outside the retina circle must remain exactly 0 after any corruption."""
         img = create_synthetic_fundus_image(h=256, w=256, with_patterns=True)

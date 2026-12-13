@@ -230,6 +230,22 @@ input[type="file"].hidden-input {
   font-size: 0.8rem;
 }
 
+.latency-details {
+  margin-top: 10px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.latency-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.latency-text {
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
 .metric-cell strong {
   display: block;
   font-size: 0.95rem;

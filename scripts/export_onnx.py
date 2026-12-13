@@ -46,7 +46,7 @@ from basira.data.loaders import read_split_csv
 from basira.eval.calibration import PlattScaler
 from basira.eval.inference import build_and_load_model, find_split_file, run_inference
 from basira.eval.metrics import compute_auc, sensitivity_at_specificity
-from basira.eval.quality import QualityGate
+from basira.eval.quality import QualityGate, RetinalImageCheck
 from basira.models.backbone import resolve_timm_backbone_name
 from basira.models.export import (
     convert_onnx_fp32_to_fp16,
@@ -188,6 +188,7 @@ def build_model_card(
     operating_threshold: float,
     target_specificity: float,
     gate: Optional[QualityGate],
+    retinal_check: Optional[RetinalImageCheck] = None,
 ) -> dict[str, Any]:
     """Build app-ready model_card.json payload."""
     img_size = int(cfg.image.size)
@@ -219,6 +220,22 @@ def build_model_card(
             "noise_sigma_threshold": None,
             "stats": {},
             "rule": "QualityGate thresholds unavailable (run scripts/quality_analysis.py first).",
+        }
+
+    retinal_section: dict[str, Any]
+    if retinal_check is not None and retinal_check.is_fitted:
+        retinal_section = {
+            "fitted_on": "eyepacs_val",
+            "is_fitted": True,
+            "bounds": {k: float(v) for k, v in retinal_check.bounds.items()},
+            "message": "Not a retinal image",
+        }
+    else:
+        retinal_section = {
+            "fitted_on": "eyepacs_val",
+            "is_fitted": False,
+            "bounds": {},
+            "message": "Not a retinal image",
         }
 
     clahe_on = bool(cfg.image.apply_clahe)
@@ -282,6 +299,7 @@ def build_model_card(
             "fitted_on": "eyepacs_val",
         },
         "quality_gate": gate_section,
+        "retinal_check": retinal_section,
         "preprocessing": {
             "cache_tag": cache_tag,
             "apply_border_crop": bool(cfg.image.apply_border_crop),
@@ -395,16 +413,19 @@ def main(argv: Optional[list[str]] = None) -> None:
     scaler.is_fitted = True
 
     gate: Optional[QualityGate] = None
+    retinal_check: Optional[RetinalImageCheck] = None
     gate_file = report_dir / "quality" / "quality_gate.json"
     if gate_file.exists():
         with open(gate_file, "r", encoding="utf-8") as f:
             gate = QualityGate.from_dict(json.load(f))
-    if gate is None or not gate.noise_thresholds:
-        val_q_csv = report_dir / "quality" / "eyepacs_val_quality.csv"
-        if val_q_csv.exists():
-            df_q = pd.read_csv(val_q_csv)
-            if "noise_sigma" in df_q.columns:
-                gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(df_q)
+    val_q_csv = report_dir / "quality" / "eyepacs_val_quality.csv"
+    df_q: Optional[pd.DataFrame] = None
+    if val_q_csv.exists():
+        df_q = pd.read_csv(val_q_csv)
+    if (gate is None or not gate.noise_thresholds) and df_q is not None and "noise_sigma" in df_q.columns:
+        gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(df_q)
+    if df_q is not None and {"retina_fill_fraction", "rg_ratio", "rb_ratio", "mean_brightness"}.issubset(df_q.columns):
+        retinal_check = RetinalImageCheck().fit(df_q)
 
     # 2. Validation, Calibration (200), and Stratified Test (5000) Datasets
     df_val = _load_split_with_report_fallback("eyepacs_val.csv", report_dir / "eyepacs_val_predictions.csv", cfg)
@@ -557,6 +578,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         operating_threshold=threshold,
         target_specificity=float(calib_data.get("target_specificity", cfg.evaluation.target_specificity)),
         gate=gate,
+        retinal_check=retinal_check,
     )
     save_text_atomic(json.dumps(model_card, indent=2), report_dir / "model_card.json")
 
