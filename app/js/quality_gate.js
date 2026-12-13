@@ -1,0 +1,263 @@
+/**
+ * app/js/quality_gate.js
+ * ======================
+ * On-device image quality metrics & Quality Gate (5% tier) matching
+ * src/basira/eval/quality.py:
+ *   - binary_fill_holes on retina mask
+ *   - sharpness (variance of Laplacian on green channel inside eroded retina)
+ *   - noise_sigma (MAD of Immerkaer 3x3 high-pass operator on green channel)
+ *   - mean_brightness, contrast (luminance std), retina_fill_fraction
+ *   - composite score Q & 5% tier threshold check from model_card.json
+ */
+
+(function (root, factory) {
+  if (typeof module === "object" && module.exports) {
+    module.exports = factory();
+  } else {
+    root.BasiraQualityGate = factory();
+  }
+})(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+
+  const IMMERKAER_KERNEL = [1.0, -2.0, 1.0, -2.0, 4.0, -2.0, 1.0, -2.0, 1.0];
+
+  /**
+   * Fill interior 0-holes surrounded by 1-pixels (matches scipy.ndimage.binary_fill_holes).
+   */
+  function binaryFillHoles(mask, h, w) {
+    const n = h * w;
+    const visited = new Uint8Array(n);
+    const queue = new Int32Array(n);
+    let head = 0;
+    let tail = 0;
+
+    function pushIfExterior(idx) {
+      if (mask[idx] === 0 && visited[idx] === 0) {
+        visited[idx] = 1;
+        queue[tail++] = idx;
+      }
+    }
+
+    for (let x = 0; x < w; x++) {
+      pushIfExterior(x);
+      pushIfExterior((h - 1) * w + x);
+    }
+    for (let y = 0; y < h; y++) {
+      pushIfExterior(y * w);
+      pushIfExterior(y * w + (w - 1));
+    }
+
+    while (head < tail) {
+      const cur = queue[head++];
+      const y = Math.floor(cur / w);
+      const x = cur - y * w;
+      if (x > 0) pushIfExterior(cur - 1);
+      if (x + 1 < w) pushIfExterior(cur + 1);
+      if (y > 0) pushIfExterior(cur - w);
+      if (y + 1 < h) pushIfExterior(cur + w);
+    }
+
+    const filled = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      filled[i] = visited[i] === 0 ? 1 : 0;
+    }
+    return filled;
+  }
+
+  function medianFloat64(arr) {
+    if (arr.length === 0) return 0.0;
+    const sorted = Float64Array.from(arr).sort();
+    const mid = Math.floor(sorted.length / 2);
+    if (sorted.length % 2 === 1) {
+      return sorted[mid];
+    }
+    return 0.5 * (sorted[mid - 1] + sorted[mid]);
+  }
+
+  /**
+   * Compute image quality metrics matching Python `compute_image_quality_metrics`.
+   */
+  function computeImageQualityMetrics(cv, rgbUint8, size = 256, fillHoles = true) {
+    const totalPixels = size * size;
+    let rawMask = new Uint8Array(totalPixels);
+    let anyFg = false;
+
+    for (let i = 0; i < totalPixels; i++) {
+      const b = i * 3;
+      if (rgbUint8[b] > 0 || rgbUint8[b + 1] > 0 || rgbUint8[b + 2] > 0) {
+        rawMask[i] = 1;
+        anyFg = true;
+      }
+    }
+
+    const retinaMask = fillHoles && anyFg ? binaryFillHoles(rawMask, size, size) : rawMask;
+    let retinaPixelCount = 0;
+    for (let i = 0; i < totalPixels; i++) {
+      if (retinaMask[i]) retinaPixelCount++;
+    }
+
+    const fillFraction = totalPixels > 0 ? retinaPixelCount / totalPixels : 0.0;
+    if (retinaPixelCount === 0) {
+      return {
+        sharpness: 0.0,
+        noise_sigma: 0.0,
+        mean_brightness: 0.0,
+        contrast: 0.0,
+        retina_fill_fraction: 0.0,
+      };
+    }
+
+    let rgbSum = 0.0;
+    const luminances = new Float64Array(retinaPixelCount);
+    const gData = new Float64Array(totalPixels);
+    let pIdx = 0;
+    let lumSum = 0.0;
+
+    for (let i = 0; i < totalPixels; i++) {
+      const b = i * 3;
+      const r = rgbUint8[b];
+      const g = rgbUint8[b + 1];
+      const bl = rgbUint8[b + 2];
+      gData[i] = g;
+      if (retinaMask[i]) {
+        rgbSum += r + g + bl;
+        const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
+        luminances[pIdx++] = lum;
+        lumSum += lum;
+      }
+    }
+
+    const meanBrightness = rgbSum / (retinaPixelCount * 3.0);
+    const meanLum = lumSum / retinaPixelCount;
+    let lumVarSum = 0.0;
+    for (let i = 0; i < retinaPixelCount; i++) {
+      const d = luminances[i] - meanLum;
+      lumVarSum += d * d;
+    }
+    const contrast = Math.sqrt(lumVarSum / retinaPixelCount);
+
+    // Erode retina mask with 5x5 ellipse for interior sharpness & noise
+    const maskMat = cv.matFromArray(size, size, cv.CV_8UC1, retinaMask);
+    const innerMat = new cv.Mat();
+    const erodeK = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(5, 5));
+    const gMat = cv.matFromArray(size, size, cv.CV_64F, gData);
+    const lapMat = new cv.Mat();
+    const respMat = new cv.Mat();
+    const immerKernel = cv.matFromArray(3, 3, cv.CV_64F, IMMERKAER_KERNEL);
+
+    try {
+      cv.erode(maskMat, innerMat, erodeK);
+      const innerData = innerMat.data;
+      let innerCount = 0;
+      for (let i = 0; i < totalPixels; i++) {
+        if (innerData[i] > 0) innerCount++;
+      }
+      const evalMask = innerCount > 50 ? innerData : retinaMask;
+      const evalCount = innerCount > 50 ? innerCount : retinaPixelCount;
+
+      cv.Laplacian(gMat, lapMat, cv.CV_64F, 3);
+      cv.filter2D(gMat, respMat, cv.CV_64F, immerKernel);
+
+      const lapArr = lapMat.data64F;
+      const respArr = respMat.data64F;
+
+      let lapSum = 0.0;
+      const evalLap = new Float64Array(evalCount);
+      const evalResp = new Float64Array(evalCount);
+      let eIdx = 0;
+      for (let i = 0; i < totalPixels; i++) {
+        if (evalMask[i] > 0) {
+          const lv = lapArr[i];
+          evalLap[eIdx] = lv;
+          evalResp[eIdx] = respArr[i];
+          lapSum += lv;
+          eIdx++;
+        }
+      }
+
+      const lapMean = lapSum / evalCount;
+      let lapVarSum = 0.0;
+      for (let i = 0; i < evalCount; i++) {
+        const d = evalLap[i] - lapMean;
+        lapVarSum += d * d;
+      }
+      const sharpness = lapVarSum / evalCount;
+
+      const med = medianFloat64(evalResp);
+      const absDev = new Float64Array(evalCount);
+      for (let i = 0; i < evalCount; i++) {
+        absDev[i] = Math.abs(evalResp[i] - med);
+      }
+      const mad = medianFloat64(absDev);
+      const noiseSigma = (mad / 0.67448975) / 6.0;
+
+      return {
+        sharpness,
+        noise_sigma: noiseSigma,
+        mean_brightness: meanBrightness,
+        contrast,
+        retina_fill_fraction: fillFraction,
+      };
+    } finally {
+      maskMat.delete();
+      innerMat.delete();
+      erodeK.delete();
+      gMat.delete();
+      lapMat.delete();
+      respMat.delete();
+      immerKernel.delete();
+    }
+  }
+
+  /**
+   * Evaluate the 5% Quality Gate tier from model_card.json.
+   */
+  function evaluateQualityGate(metrics, qualityGateCfg) {
+    if (!qualityGateCfg || !qualityGateCfg.stats || qualityGateCfg.composite_score_threshold == null) {
+      return {
+        available: false,
+        rejected: false,
+        qualityScore: null,
+        reasons: [],
+        metrics,
+      };
+    }
+
+    const st = qualityGateCfg.stats;
+    const zSharp = (Math.log1p(metrics.sharpness) - st.sharp_mean) / (st.sharp_std + 1e-6);
+    const zContrast = (metrics.contrast - st.contrast_mean) / (st.contrast_std + 1e-6);
+    const zFill = (metrics.retina_fill_fraction - st.fill_mean) / (st.fill_std + 1e-6);
+    const zBright = -Math.abs(metrics.mean_brightness - st.bright_median) / (st.bright_std + 1e-6);
+
+    const qualityScore = zSharp + 1.2 * zContrast + 0.8 * zFill + 1.0 * zBright;
+
+    const lowQuality = qualityScore < qualityGateCfg.composite_score_threshold;
+    const highNoise =
+      qualityGateCfg.noise_sigma_threshold != null &&
+      metrics.noise_sigma > qualityGateCfg.noise_sigma_threshold;
+
+    const reasons = [];
+    if (highNoise) reasons.push("noise");
+    if (lowQuality) {
+      if (zSharp < -1.0) reasons.push("blur");
+      if (zBright < -1.0) reasons.push("brightness");
+      if (zContrast < -1.0) reasons.push("contrast");
+      if (zFill < -1.0) reasons.push("framing");
+      if (reasons.length === 0) reasons.push("composite");
+    }
+
+    return {
+      available: true,
+      rejected: Boolean(lowQuality || highNoise),
+      qualityScore,
+      reasons,
+      metrics,
+    };
+  }
+
+  return {
+    binaryFillHoles,
+    computeImageQualityMetrics,
+    evaluateQualityGate,
+  };
+});

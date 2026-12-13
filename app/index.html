@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f2d4c" />
+  <title>Basira AI — DR Screening</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <div class="brand">
+        <h1 id="appTitle">Basira AI</h1>
+        <p id="appSubtitle">On-Device Diabetic Retinopathy Screening</p>
+      </div>
+      <button id="langToggle" class="lang-btn" type="button">اردو</button>
+    </header>
+
+    <section class="status-bar">
+      <span id="runtimeStatus">Loading offline AI runtime...</span>
+      <span id="offlineBadge" class="badge">Offline-capable PWA</span>
+    </section>
+
+    <section class="card">
+      <label id="captureLabel" class="capture-label" for="fileInput">
+        Take Photo / Choose Image
+      </label>
+      <input id="fileInput" class="hidden-input" type="file" accept="image/*" capture />
+
+      <div id="customModelRow" class="custom-model-row hidden">
+        <label for="onnxInput" id="customModelLabel">Load local .onnx file (optional)</label>
+        <input id="onnxInput" class="hidden-input" type="file" accept=".onnx" />
+      </div>
+    </section>
+
+    <section id="loadingCard" class="card hidden">
+      <p id="analyzingText">Checking image quality &amp; running inference...</p>
+    </section>
+
+    <section id="resultSection" class="card hidden">
+      <div class="preview-wrap">
+        <canvas id="previewCanvas" width="256" height="256"></canvas>
+      </div>
+
+      <!-- Rejected by 5% Quality Gate: show retake prompt and NO screening result -->
+      <div id="retakeBox" class="retake-box hidden">
+        <h2 id="retakeTitle">Please retake the photo</h2>
+        <p id="retakeBody">
+          Image quality did not pass the 5% quality gate. No screening result can be shown.
+        </p>
+        <ul id="retakeReasons"></ul>
+      </div>
+
+      <!-- Passed Quality Gate: show risk score, refer/no referral, and quality metrics -->
+      <div id="screeningBox" class="hidden">
+        <span id="decisionPill" class="decision-pill"></span>
+        <div class="risk-row">
+          <span id="riskLabel">Referable DR Risk</span>
+          <span id="riskValue" class="risk-value">0.0%</span>
+        </div>
+        <div style="font-size: 0.85rem; color: var(--muted);">
+          <span id="thresholdLabel">Operating threshold</span>: <strong id="thresholdVal">0.2785</strong>
+        </div>
+
+        <div id="camRow" class="cam-row hidden">
+          <label>
+            <input type="checkbox" id="camToggle" />
+            <span id="camToggleLabel">Show feature activation map (CAM)</span>
+          </label>
+        </div>
+      </div>
+
+      <div id="qualityMetricsBox" class="metrics-grid">
+        <div class="metric-cell">
+          <span id="lblSharpness">Sharpness</span>
+          <strong id="valSharpness">—</strong>
+        </div>
+        <div class="metric-cell">
+          <span id="lblBrightness">Brightness</span>
+          <strong id="valBrightness">—</strong>
+        </div>
+        <div class="metric-cell">
+          <span id="lblNoise">Noise sigma</span>
+          <strong id="valNoise">—</strong>
+        </div>
+      </div>
+
+      <!-- Clear disclaimer on every result screen -->
+      <div class="disclaimer" role="note">
+        <strong id="disclaimerTitle">Important Notice</strong>
+        <span id="disclaimerText">
+          Screening aid only — not a medical device and not a medical diagnosis. Always consult a qualified eye-care clinician.
+        </span>
+      </div>
+    </section>
+  </main>
+
+  <script src="./vendor/opencv/opencv.js"></script>
+  <script src="./vendor/ort/ort.wasm.min.js"></script>
+  <script src="./js/i18n.js"></script>
+  <script src="./js/preprocess.js"></script>
+  <script src="./js/quality_gate.js"></script>
+  <script src="./js/app.js"></script>
+</body>
+</html>

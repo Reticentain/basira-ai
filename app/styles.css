@@ -1,0 +1,261 @@
+@font-face {
+  font-family: "Noto Nastaliq Urdu";
+  src: url("./vendor/fonts/noto-nastaliq-urdu-arabic-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Noto Nastaliq Urdu";
+  src: url("./vendor/fonts/noto-nastaliq-urdu-arabic-700-normal.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --bg: #0b192c;
+  --surface: #132742;
+  --surface-alt: #1b3456;
+  --text: #f3f6fa;
+  --muted: #a6b8cf;
+  --accent: #38bdf8;
+  --refer: #ef4444;
+  --refer-bg: rgba(239, 68, 68, 0.16);
+  --safe: #22c55e;
+  --safe-bg: rgba(34, 197, 94, 0.16);
+  --warn: #f59e0b;
+  --warn-bg: rgba(245, 158, 11, 0.16);
+  --border: rgba(255, 255, 255, 0.12);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+html[dir="rtl"] body {
+  font-family: "Noto Nastaliq Urdu", serif;
+  line-height: 2.05;
+}
+
+.container {
+  max-width: 540px;
+  margin: 0 auto;
+  padding: 16px 16px 40px;
+}
+
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.brand h1 {
+  margin: 0;
+  font-size: 1.45rem;
+}
+
+.brand p {
+  margin: 2px 0 0;
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+
+.lang-btn {
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 14px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.status-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 0.85rem;
+  margin-bottom: 16px;
+}
+
+.badge {
+  background: var(--surface-alt);
+  color: var(--accent);
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+.capture-label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 54px;
+  background: var(--accent);
+  color: #061423;
+  font-weight: 700;
+  font-size: 1.02rem;
+  border-radius: 12px;
+  padding: 12px 16px;
+  cursor: pointer;
+  text-align: center;
+}
+
+.capture-label.disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+input[type="file"].hidden-input {
+  display: none;
+}
+
+.custom-model-row {
+  margin-top: 12px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.custom-model-row label {
+  display: inline-block;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.preview-wrap {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 12px;
+}
+
+#previewCanvas {
+  max-width: 100%;
+  width: 256px;
+  height: 256px;
+  border-radius: 14px;
+  background: #000;
+  border: 1px solid var(--border);
+}
+
+.decision-pill {
+  display: inline-block;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 1.1rem;
+  margin-bottom: 8px;
+}
+
+.decision-pill.refer {
+  background: var(--refer-bg);
+  color: var(--refer);
+  border: 1px solid var(--refer);
+}
+
+.decision-pill.no-refer {
+  background: var(--safe-bg);
+  color: var(--safe);
+  border: 1px solid var(--safe);
+}
+
+.retake-box {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn);
+  border-radius: 14px;
+  padding: 14px;
+  margin-bottom: 12px;
+}
+
+.retake-box h2 {
+  margin: 0 0 6px;
+  color: var(--warn);
+  font-size: 1.15rem;
+}
+
+.risk-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin: 8px 0;
+}
+
+.risk-value {
+  font-size: 1.6rem;
+  font-weight: 700;
+}
+
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.metric-cell {
+  background: var(--surface-alt);
+  border-radius: 10px;
+  padding: 8px;
+  text-align: center;
+  font-size: 0.8rem;
+}
+
+.metric-cell strong {
+  display: block;
+  font-size: 0.95rem;
+  margin-top: 2px;
+}
+
+.disclaimer {
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-size: 0.85rem;
+  margin-top: 14px;
+}
+
+.disclaimer strong {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--accent);
+}
+
+.cam-row {
+  margin-top: 12px;
+  font-size: 0.88rem;
+}
+
+.hidden {
+  display: none !important;
+}

@@ -1,0 +1,356 @@
+/**
+ * app/js/app.js
+ * =============
+ * Offline PWA controller for Basira AI:
+ *   - Registers Service Worker (./sw.js)
+ *   - Loads ./model/model_card.json and ./model/model.onnx (vendored ORT WASM, no CDN)
+ *   - Runs Stage-1 OpenCV.js preprocessing matching Python
+ *   - Runs on-device 5% Quality Gate (sharpness, brightness, noise_sigma)
+ *   - If rejected: displays "please retake the photo" and hides screening result
+ *   - If accepted: runs ONNX inference, Platt calibration, threshold decision,
+ *     and optional feature activation overlay
+ *   - Supports English (LTR) and Urdu (RTL, Noto Nastaliq Urdu) toggle
+ */
+
+(function () {
+  "use strict";
+
+  const state = {
+    lang: "en",
+    cv: null,
+    session: null,
+    modelCard: null,
+    lastPreprocessedRgb: null,
+    lastFeatures: null,
+    lastFeatureShape: null,
+    lastResult: null,
+  };
+
+  function el(id) {
+    return document.getElementById(id);
+  }
+
+  function sigmoid(x) {
+    return 1.0 / (1.0 + Math.exp(-x));
+  }
+
+  function applyLanguage(lang) {
+    state.lang = lang === "ur" ? "ur" : "en";
+    const s = window.BasiraI18n.STRINGS[state.lang];
+    document.documentElement.lang = s.lang;
+    document.documentElement.dir = s.dir;
+
+    el("appTitle").textContent = s.appTitle;
+    el("appSubtitle").textContent = s.appSubtitle;
+    el("langToggle").textContent = s.toggleLabel;
+    el("offlineBadge").textContent = s.offlineBadge;
+    el("captureLabel").textContent = s.captureButton;
+    el("customModelLabel").textContent = s.loadCustomModel;
+    el("analyzingText").textContent = s.analyzing;
+    el("retakeTitle").textContent = s.retakeTitle;
+    el("retakeBody").textContent = s.retakeBody;
+    el("riskLabel").textContent = s.riskLabel;
+    el("thresholdLabel").textContent = s.thresholdLabel;
+    el("lblSharpness").textContent = s.sharpness;
+    el("lblBrightness").textContent = s.brightness;
+    el("lblNoise").textContent = s.noise;
+    el("camToggleLabel").textContent = s.camToggle;
+    el("disclaimerTitle").textContent = s.disclaimerTitle;
+    el("disclaimerText").textContent = s.disclaimerText;
+
+    if (state.session) {
+      el("runtimeStatus").textContent = s.statusReady;
+    } else if (state.cv) {
+      el("runtimeStatus").textContent = s.statusNoModel;
+    } else {
+      el("runtimeStatus").textContent = s.statusLoading;
+    }
+
+    if (state.lastResult) {
+      renderResult(state.lastResult);
+    }
+  }
+
+  function drawRgbToCanvas(rgbUint8, size, overlayHeatmap = null) {
+    const canvas = el("previewCanvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    const imgData = ctx.createImageData(size, size);
+    const dst = imgData.data;
+
+    for (let i = 0; i < size * size; i++) {
+      const b3 = i * 3;
+      const b4 = i * 4;
+      let r = rgbUint8[b3];
+      let g = rgbUint8[b3 + 1];
+      let b = rgbUint8[b3 + 2];
+
+      const insideRetina = r > 0 || g > 0 || b > 0;
+      if (overlayHeatmap && insideRetina) {
+        const h = overlayHeatmap[i];
+        const hr = Math.min(255, Math.round(255 * Math.max(0, 1.5 - Math.abs(4 * h - 3))));
+        const hg = Math.min(255, Math.round(255 * Math.max(0, 1.5 - Math.abs(4 * h - 2))));
+        const hb = Math.min(255, Math.round(255 * Math.max(0, 1.5 - Math.abs(4 * h - 1))));
+        r = Math.round(0.6 * r + 0.4 * hr);
+        g = Math.round(0.6 * g + 0.4 * hg);
+        b = Math.round(0.6 * b + 0.4 * hb);
+      }
+
+      dst[b4] = r;
+      dst[b4 + 1] = g;
+      dst[b4 + 2] = b;
+      dst[b4 + 3] = 255;
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  function buildFeatureOverlay(features, featShape, targetSize) {
+    if (!features || !featShape || featShape.length < 4) return null;
+    const [, C, fh, fw] = featShape;
+    const spatialN = fh * fw;
+    const coarse = new Float32Array(spatialN);
+    let minV = Infinity;
+    let maxV = -Infinity;
+
+    for (let p = 0; p < spatialN; p++) {
+      let sum = 0;
+      for (let c = 0; c < C; c++) {
+        const v = features[c * spatialN + p];
+        if (v > 0) sum += v;
+      }
+      const val = sum / C;
+      coarse[p] = val;
+      if (val < minV) minV = val;
+      if (val > maxV) maxV = val;
+    }
+
+    const norm = new Float32Array(targetSize * targetSize);
+    const denom = maxV > minV ? maxV - minV : 1.0;
+    for (let y = 0; y < targetSize; y++) {
+      const sy = Math.min(fh - 1, Math.floor((y / targetSize) * fh));
+      for (let x = 0; x < targetSize; x++) {
+        const sx = Math.min(fw - 1, Math.floor((x / targetSize) * fw));
+        norm[y * targetSize + x] = (coarse[sy * fw + sx] - minV) / denom;
+      }
+    }
+    return norm;
+  }
+
+  function renderResult(res) {
+    state.lastResult = res;
+    const s = window.BasiraI18n.STRINGS[state.lang];
+    el("resultSection").classList.remove("hidden");
+
+    el("valSharpness").textContent = res.quality.metrics.sharpness.toFixed(1);
+    el("valBrightness").textContent = res.quality.metrics.mean_brightness.toFixed(1);
+    el("valNoise").textContent = res.quality.metrics.noise_sigma.toFixed(2);
+
+    if (res.quality.rejected) {
+      el("retakeBox").classList.remove("hidden");
+      el("screeningBox").classList.add("hidden");
+      const reasonMap = {
+        noise: s.reasonNoise,
+        blur: s.reasonBlur,
+        brightness: s.reasonBrightness,
+        contrast: s.reasonContrast,
+        framing: s.reasonFraming,
+        composite: s.reasonComposite,
+      };
+      const list = el("retakeReasons");
+      list.innerHTML = "";
+      for (const r of res.quality.reasons) {
+        const li = document.createElement("li");
+        li.textContent = reasonMap[r] || r;
+        list.appendChild(li);
+      }
+    } else {
+      el("retakeBox").classList.add("hidden");
+      el("screeningBox").classList.remove("hidden");
+
+      const pill = el("decisionPill");
+      pill.textContent = res.refer ? s.resultRefer : s.resultNoRefer;
+      pill.className = "decision-pill " + (res.refer ? "refer" : "no-refer");
+
+      el("riskValue").textContent = (res.riskProb * 100.0).toFixed(1) + "%";
+      el("thresholdVal").textContent = res.threshold.toFixed(4);
+
+      if (state.lastFeatures) {
+        el("camRow").classList.remove("hidden");
+      } else {
+        el("camRow").classList.add("hidden");
+      }
+    }
+  }
+
+  async function decodeImageFileToRgba(file) {
+    const bitmap = await createImageBitmap(file);
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(bitmap, 0, 0);
+    const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+    if (bitmap.close) bitmap.close();
+    return { data: new Uint8Array(imgData.data.buffer), width: imgData.width, height: imgData.height };
+  }
+
+  async function processFile(file) {
+    if (!file || !state.cv || !state.session || !state.modelCard) return;
+
+    el("loadingCard").classList.remove("hidden");
+    el("resultSection").classList.add("hidden");
+    el("camToggle").checked = false;
+
+    try {
+      const raw = await decodeImageFileToRgba(file);
+      const card = state.modelCard;
+      const size = card.input.size || 256;
+      const prep = card.preprocessing || {};
+
+      // Stage 1: identical crop, pad, resize, CLAHE, and background zeroing
+      const rgbPreprocessed = window.BasiraPreprocess.cropAndEnhance(
+        state.cv,
+        raw.data,
+        raw.width,
+        raw.height,
+        4,
+        {
+          size,
+          applyClahe: prep.apply_clahe !== false,
+          claheClipLimit: prep.clahe_clip_limit ?? 2.0,
+          claheTileGrid: prep.clahe_tile_grid ?? [8, 8],
+          tol: prep.border_crop_tol ?? 10,
+        }
+      );
+
+      state.lastPreprocessedRgb = rgbPreprocessed;
+      drawRgbToCanvas(rgbPreprocessed, size, null);
+
+      // Quality Gate (5% tier from model_card.json)
+      const qMetrics = window.BasiraQualityGate.computeImageQualityMetrics(
+        state.cv,
+        rgbPreprocessed,
+        size,
+        true
+      );
+      const qGate = window.BasiraQualityGate.evaluateQualityGate(qMetrics, card.quality_gate);
+
+      if (qGate.rejected) {
+        state.lastFeatures = null;
+        state.lastFeatureShape = null;
+        renderResult({ quality: qGate, rejected: true });
+        return;
+      }
+
+      // Stage 2: Normalize to NCHW float32 tensor
+      const tensorData = window.BasiraPreprocess.toTensorAndNormalize(
+        rgbPreprocessed,
+        size,
+        card.input.mean,
+        card.input.std
+      );
+      const inputName = state.session.inputNames[0];
+      const ortTensor = new window.ort.Tensor("float32", tensorData, [1, 3, size, size]);
+      const outputs = await state.session.run({ [inputName]: ortTensor });
+
+      const logitName = state.session.outputNames[0];
+      const rawLogit = Number(outputs[logitName].data[0]);
+
+      if (state.session.outputNames.length >= 2) {
+        const featOut = outputs[state.session.outputNames[1]];
+        state.lastFeatures = Float32Array.from(featOut.data);
+        state.lastFeatureShape = featOut.dims;
+      } else {
+        state.lastFeatures = null;
+        state.lastFeatureShape = null;
+      }
+
+      const cal = card.calibration || { slope: 1.0, intercept: 0.0, operating_threshold: 0.2785 };
+      const riskProb = sigmoid(cal.slope * rawLogit + cal.intercept);
+      const threshold = Number(cal.operating_threshold);
+      const refer = riskProb >= threshold;
+
+      renderResult({
+        quality: qGate,
+        rawLogit,
+        riskProb,
+        threshold,
+        refer,
+      });
+    } finally {
+      el("loadingCard").classList.add("hidden");
+    }
+  }
+
+  async function initRuntime() {
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    }
+
+    el("langToggle").addEventListener("click", () => {
+      applyLanguage(state.lang === "en" ? "ur" : "en");
+    });
+
+    el("fileInput").addEventListener("change", (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (f) processFile(f);
+      ev.target.value = "";
+    });
+
+    el("camToggle").addEventListener("change", (ev) => {
+      if (!state.lastPreprocessedRgb || !state.modelCard) return;
+      const size = state.modelCard.input.size || 256;
+      if (ev.target.checked && state.lastFeatures) {
+        const overlay = buildFeatureOverlay(state.lastFeatures, state.lastFeatureShape, size);
+        drawRgbToCanvas(state.lastPreprocessedRgb, size, overlay);
+      } else {
+        drawRgbToCanvas(state.lastPreprocessedRgb, size, null);
+      }
+    });
+
+    el("onnxInput").addEventListener("change", async (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      const buf = await f.arrayBuffer();
+      state.session = await window.ort.InferenceSession.create(new Uint8Array(buf), {
+        executionProviders: ["wasm"],
+      });
+      el("captureLabel").classList.remove("disabled");
+      applyLanguage(state.lang);
+    });
+
+    el("captureLabel").classList.add("disabled");
+    applyLanguage("en");
+
+    // 1. Resolve vendored OpenCV.js
+    state.cv = await window.BasiraPreprocess.resolveOpenCV(window.cv);
+
+    // 2. Load model_card.json
+    const cardResp = await fetch("./model/model_card.json");
+    state.modelCard = await cardResp.json();
+
+    // 3. Configure vendored ONNXRuntime Web WASM (no CDN, single-threaded for GitHub Pages)
+    window.ort.env.wasm.wasmPaths = "./vendor/ort/";
+    window.ort.env.wasm.numThreads = 1;
+
+    try {
+      const modelResp = await fetch("./model/model.onnx");
+      if (modelResp.ok) {
+        const modelBuf = await modelResp.arrayBuffer();
+        state.session = await window.ort.InferenceSession.create(new Uint8Array(modelBuf), {
+          executionProviders: ["wasm"],
+        });
+        el("captureLabel").classList.remove("disabled");
+      } else {
+        el("customModelRow").classList.remove("hidden");
+      }
+    } catch (_err) {
+      el("customModelRow").classList.remove("hidden");
+    }
+
+    applyLanguage(state.lang);
+  }
+
+  window.addEventListener("DOMContentLoaded", initRuntime);
+})();
