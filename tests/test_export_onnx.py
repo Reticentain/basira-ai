@@ -300,6 +300,15 @@ class TestONNXExportAndParity:
         )
         scaler = PlattScaler(slope=1.0, intercept=0.0)
         scaler.is_fitted = True
+        rng = np.random.default_rng(1)
+        q_df = pd.DataFrame({
+            "sharpness": rng.normal(100.0, 10.0, size=50),
+            "noise_sigma": rng.uniform(0.5, 2.0, size=50),
+            "contrast": rng.normal(40.0, 4.0, size=50),
+            "retina_fill_fraction": rng.uniform(0.60, 0.70, size=50),
+            "mean_brightness": rng.normal(120.0, 10.0, size=50),
+        })
+        gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(q_df)
 
         card = build_model_card(
             run_name="run",
@@ -312,7 +321,7 @@ class TestONNXExportAndParity:
             scaler=scaler,
             operating_threshold=0.2785,
             target_specificity=0.90,
-            gate=None,
+            gate=gate,
         )
         assert card["model"]["recommended_variant"] == "fp16"
         assert card["model"]["recommended_file"] == "run_fp16.onnx"
@@ -333,9 +342,74 @@ class TestONNXExportAndParity:
                 scaler=scaler,
                 operating_threshold=0.2785,
                 target_specificity=0.90,
-                gate=None,
+                gate=gate,
                 recommended=broken_rec,
             )
+
+    def test_missing_gate_stats_fails_loudly_and_refresh_card(self, tmp_path, monkeypatch):
+        """Missing gate stats must fail loudly; --refresh-card rewrites model_card.json from quality outputs."""
+        from scripts.export_onnx import main as export_onnx_main
+
+        run_name = "refresh_run"
+        cfg = load_config()
+        cfg.output.reports = str(tmp_path / "reports")
+        cfg.output.checkpoints = str(tmp_path / "checkpoints")
+        report_dir = pathlib.Path(cfg.output.reports) / run_name
+        quality_dir = report_dir / "quality"
+        quality_dir.mkdir(parents=True)
+
+        with open(report_dir / "calibration.json", "w", encoding="utf-8") as f:
+            json.dump({"slope": 1.05, "intercept": -0.1, "operating_threshold": 0.28, "target_specificity": 0.90}, f)
+
+        export_payload = {
+            "run_name": run_name,
+            "backbone": "efficientnet_b0",
+            "opset_version": 17,
+            "input_size": 256,
+            "last_feature_layer": "conv_head",
+            "feature_shape": [1280, 8, 8],
+            "targets": {"target_max_size_mb": 15.0, "target_max_auc_drop": 0.02},
+            "variants": {
+                "fp16": {
+                    "onnx_path": f"{run_name}_fp16.onnx",
+                    "size_mb": 8.1,
+                    "eyepacs_val": {"auc": 0.92, "auc_drop": 0.0001},
+                    "eyepacs_test_5k": {"auc": 0.91, "auc_drop": 0.0001},
+                }
+            },
+        }
+        with open(report_dir / "export_results.json", "w", encoding="utf-8") as f:
+            json.dump(export_payload, f)
+
+        monkeypatch.setattr("scripts.export_onnx.load_config", lambda: cfg)
+
+        # 1. Missing quality_gate.json / eyepacs_val_quality.csv must fail loudly (no nulls)
+        with pytest.raises(RuntimeError, match="Missing fitted QualityGate"):
+            export_onnx_main(["--run-name", run_name, "--refresh-card"])
+
+        # 2. Populate eyepacs_val_quality.csv and refresh model_card.json without checkpoint/ONNX
+        rng = np.random.default_rng(7)
+        q_df = pd.DataFrame({
+            "sharpness": rng.normal(120.0, 12.0, size=60),
+            "noise_sigma": rng.uniform(0.5, 2.5, size=60),
+            "contrast": rng.normal(42.0, 4.0, size=60),
+            "retina_fill_fraction": rng.uniform(0.58, 0.72, size=60),
+            "mean_brightness": rng.normal(115.0, 8.0, size=60),
+            "rg_ratio": rng.uniform(1.4, 2.0, size=60),
+            "rb_ratio": rng.uniform(2.2, 3.4, size=60),
+            "corner_black_fraction": np.ones(60),
+        })
+        q_df.to_csv(quality_dir / "eyepacs_val_quality.csv", index=False)
+
+        export_onnx_main(["--run-name", run_name, "--refresh-card"])
+        card = json.loads((report_dir / "model_card.json").read_text(encoding="utf-8"))
+        qg = card["quality_gate"]
+        assert qg["composite_score_threshold"] is not None
+        assert qg["noise_sigma_threshold"] is not None
+        for key in ("sharpness", "brightness", "contrast", "fill_fraction", "colour_cast", "noise_sigma"):
+            assert key in qg["checks"]
+            assert "direction" in qg["checks"][key]
+        assert card["retinal_check"]["is_fitted"] is True
 
     def test_identify_sensitive_nodes_and_quantization_modes(self, tmp_path):
         """Verify sensitive-node detection, Percentile/Entropy/QOperator, and dynamic weights export."""

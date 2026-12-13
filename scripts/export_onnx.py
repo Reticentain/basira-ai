@@ -92,6 +92,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         choices=["auto", "baseline", "percentile", "entropy", "exclude_sensitive", "qoperator", "dynamic", "all"],
         help="INT8 quantization strategy: 'auto' tries percentile -> entropy -> exclude_sensitive -> qoperator+dynamic and stops once AUC drop <= 0.02.",
     )
+    parser.add_argument(
+        "--refresh-card",
+        action="store_true",
+        help="Rewrite ONLY model_card.json from existing export_results.json and quality_analysis outputs without re-running ONNX exports or evaluation.",
+    )
     parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="Config overrides.")
     return parser.parse_args(argv)
 
@@ -310,6 +315,50 @@ def validate_recommended_model(
         )
 
 
+def load_quality_gate_and_retinal_check(
+    report_dir: pathlib.Path,
+    run_name: str,
+) -> tuple[QualityGate, Optional[RetinalImageCheck], Optional[pd.DataFrame]]:
+    """
+    Load fitted QualityGate and RetinalImageCheck from reports/<run>/quality/.
+    Fails loudly if QualityGate stats or 5% thresholds (including noise_sigma) are missing.
+    """
+    gate: Optional[QualityGate] = None
+    retinal_check: Optional[RetinalImageCheck] = None
+    quality_dir = report_dir / "quality"
+    gate_file = quality_dir / "quality_gate.json"
+    val_q_csv = quality_dir / "eyepacs_val_quality.csv"
+
+    if gate_file.exists():
+        with open(gate_file, "r", encoding="utf-8") as f:
+            gate = QualityGate.from_dict(json.load(f))
+
+    df_q: Optional[pd.DataFrame] = None
+    if val_q_csv.exists():
+        df_q = pd.read_csv(val_q_csv)
+
+    if (gate is None or not gate.is_fitted or not gate.noise_thresholds) and df_q is not None and "noise_sigma" in df_q.columns:
+        gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(df_q)
+
+    if (
+        gate is None
+        or not gate.is_fitted
+        or not gate.stats
+        or gate.thresholds.get("reject_5%") is None
+        or gate.noise_thresholds.get("reject_5%") is None
+    ):
+        raise RuntimeError(
+            f"Missing fitted QualityGate stats or 5% thresholds (composite_score / noise_sigma) in '{quality_dir}'. "
+            f"Run `python scripts/quality_analysis.py --run-name {run_name} --recompute` first, "
+            f"then re-run `python scripts/export_onnx.py --run-name {run_name} --refresh-card`."
+        )
+
+    if df_q is not None and {"retina_fill_fraction", "rg_ratio", "rb_ratio", "mean_brightness"}.issubset(df_q.columns):
+        retinal_check = RetinalImageCheck().fit(df_q)
+
+    return gate, retinal_check, df_q
+
+
 def build_model_card(
     run_name: str,
     backbone: str,
@@ -325,42 +374,107 @@ def build_model_card(
     retinal_check: Optional[RetinalImageCheck] = None,
     recommended: Optional[dict[str, Any]] = None,
     max_auc_drop: float = 0.02,
+    df_q: Optional[pd.DataFrame] = None,
 ) -> dict[str, Any]:
     """Build app-ready model_card.json payload."""
     if recommended is None:
         recommended = select_recommended_model(variant_results, max_auc_drop=max_auc_drop)
     validate_recommended_model(recommended, variant_results, max_auc_drop=max_auc_drop)
 
+    if (
+        gate is None
+        or not gate.is_fitted
+        or not gate.stats
+        or gate.thresholds.get("reject_5%") is None
+        or gate.noise_thresholds.get("reject_5%") is None
+    ):
+        raise RuntimeError(
+            f"Refusing to write model_card.json with null QualityGate thresholds for '{run_name}'. "
+            f"Run scripts/quality_analysis.py --run-name {run_name} first."
+        )
+
     img_size = int(cfg.image.size)
     cache_tag = compute_cache_tag(cfg)
 
-    gate_section: dict[str, Any]
-    if gate is not None and gate.is_fitted:
-        thresh_5 = gate.thresholds.get("reject_5%")
-        noise_5 = gate.noise_thresholds.get("reject_5%")
-        gate_section = {
-            "tier": "reject_5%",
-            "fitted_on": "eyepacs_val",
-            "composite_score_threshold": float(thresh_5) if thresh_5 is not None else None,
-            "noise_sigma_threshold": float(noise_5) if noise_5 is not None else None,
-            "stats": {k: float(v) for k, v in gate.stats.items()},
-            "composite_weights": {
-                "log_sharpness_z": 1.0,
-                "contrast_z": 1.2,
-                "retina_fill_fraction_z": 0.8,
-                "brightness_abs_deviation_z": -1.0,
-            },
-            "rule": "Reject if composite_score < composite_score_threshold or noise_sigma > noise_sigma_threshold",
-        }
-    else:
-        gate_section = {
-            "tier": "reject_5%",
-            "fitted_on": "eyepacs_val",
-            "composite_score_threshold": None,
-            "noise_sigma_threshold": None,
-            "stats": {},
-            "rule": "QualityGate thresholds unavailable (run scripts/quality_analysis.py first).",
-        }
+    thresh_5 = float(gate.thresholds["reject_5%"])
+    noise_5 = float(gate.noise_thresholds["reject_5%"])
+    st = {k: float(v) for k, v in gate.stats.items()}
+
+    checks_5pct: dict[str, dict[str, Any]] = {
+        "composite_score": {
+            "threshold": thresh_5,
+            "direction": "lower_bound",
+            "reject_if": "composite_score < threshold",
+        },
+        "sharpness": {
+            "z_reject_threshold": -1.0,
+            "val_log_mean": st["sharp_mean"],
+            "val_log_std": st["sharp_std"],
+            "direction": "lower_bound",
+            "reject_if": "log1p(sharpness) z-score < -1.0 (contributes to composite_score)",
+        },
+        "brightness": {
+            "val_median": st["bright_median"],
+            "val_std": st["bright_std"],
+            "z_abs_deviation_threshold": 1.0,
+            "direction": "two_sided",
+            "reject_if": "|mean_brightness - val_median| / val_std > 1.0 (contributes to composite_score)",
+        },
+        "contrast": {
+            "z_reject_threshold": -1.0,
+            "val_mean": st["contrast_mean"],
+            "val_std": st["contrast_std"],
+            "direction": "lower_bound",
+            "reject_if": "contrast z-score < -1.0 (contributes to composite_score)",
+        },
+        "fill_fraction": {
+            "z_reject_threshold": -1.0,
+            "val_mean": st["fill_mean"],
+            "val_std": st["fill_std"],
+            "direction": "lower_bound",
+            "reject_if": "retina_fill_fraction z-score < -1.0 (contributes to composite_score)",
+        },
+        "noise_sigma": {
+            "threshold": noise_5,
+            "direction": "upper_bound",
+            "reject_if": "noise_sigma > threshold",
+        },
+        "colour_cast": {
+            "direction": "two_sided",
+            "rg_min": float(retinal_check.bounds["rg_min"]) if (retinal_check and retinal_check.is_fitted) else None,
+            "rg_max": float(retinal_check.bounds["rg_max"]) if (retinal_check and retinal_check.is_fitted) else None,
+            "rb_min": float(retinal_check.bounds["rb_min"]) if (retinal_check and retinal_check.is_fitted) else None,
+            "rb_max": float(retinal_check.bounds["rb_max"]) if (retinal_check and retinal_check.is_fitted) else None,
+            "reject_if": "rg_ratio or rb_ratio outside eyepacs_val [0.5%, 99.5%] bounds",
+        },
+    }
+
+    if df_q is not None:
+        if "sharpness" in df_q.columns:
+            checks_5pct["sharpness"]["p5"] = float(np.percentile(df_q["sharpness"].values, 5.0))
+        if "mean_brightness" in df_q.columns:
+            checks_5pct["brightness"]["p5"] = float(np.percentile(df_q["mean_brightness"].values, 5.0))
+            checks_5pct["brightness"]["p95"] = float(np.percentile(df_q["mean_brightness"].values, 95.0))
+        if "contrast" in df_q.columns:
+            checks_5pct["contrast"]["p5"] = float(np.percentile(df_q["contrast"].values, 5.0))
+        if "retina_fill_fraction" in df_q.columns:
+            checks_5pct["fill_fraction"]["p5"] = float(np.percentile(df_q["retina_fill_fraction"].values, 5.0))
+
+    gate_section: dict[str, Any] = {
+        "tier": "reject_5%",
+        "fitted_on": "eyepacs_val",
+        "composite_score_threshold": thresh_5,
+        "noise_sigma_threshold": noise_5,
+        "stats": st,
+        "checks": checks_5pct,
+        "composite_weights": {
+            "log_sharpness_z": 1.0,
+            "contrast_z": 1.2,
+            "retina_fill_fraction_z": 0.8,
+            "brightness_abs_deviation_z": -1.0,
+        },
+        "rule": "Reject if composite_score < composite_score_threshold or noise_sigma > noise_sigma_threshold",
+    }
 
     retinal_section: dict[str, Any]
     if retinal_check is not None and retinal_check.is_fitted:
@@ -566,6 +680,66 @@ def main(argv: Optional[list[str]] = None) -> None:
     sync_image_cfg_from_cache_tag(cfg)
 
     run_name = args.run_name.strip()
+    report_dir = pathlib.Path(args.report_dir) if args.report_dir else pathlib.Path(cfg.output.reports) / run_name
+    report_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Calibration & Quality Gate (frozen on eyepacs_val ONLY; fail loudly if missing)
+    calib_file = report_dir / "calibration.json"
+    if not calib_file.exists():
+        raise FileNotFoundError(
+            f"Calibration file not found: {calib_file}. Please run scripts/evaluate.py first."
+        )
+    with open(calib_file, "r", encoding="utf-8") as f:
+        calib_data = json.load(f)
+    threshold = float(calib_data["operating_threshold"])
+    scaler = PlattScaler(slope=float(calib_data["slope"]), intercept=float(calib_data["intercept"]))
+    scaler.is_fitted = True
+
+    gate, retinal_check, df_q = load_quality_gate_and_retinal_check(report_dir, run_name=run_name)
+
+    if args.refresh_card:
+        export_res_file = report_dir / "export_results.json"
+        if not export_res_file.exists():
+            raise FileNotFoundError(
+                f"export_results.json not found at {export_res_file}; run full export_onnx.py first."
+            )
+        with open(export_res_file, "r", encoding="utf-8") as f:
+            export_payload = json.load(f)
+        if export_payload.get("input_size"):
+            cfg.image.size = int(export_payload["input_size"])
+        variant_results = export_payload["variants"]
+        target_max_drop = float(
+            export_payload.get("targets", {}).get("target_max_auc_drop", cfg.compression.target_max_auc_drop)
+        )
+        recommended = select_recommended_model(
+            variant_results=variant_results,
+            max_auc_drop=target_max_drop,
+            target_max_size_mb=float(
+                export_payload.get("targets", {}).get("target_max_size_mb", cfg.compression.target_max_size_mb)
+            ),
+            int8_attempts=export_payload.get("int8_attempts"),
+        )
+        model_card = build_model_card(
+            run_name=run_name,
+            backbone=export_payload["backbone"],
+            cfg=cfg,
+            last_feature_layer=export_payload["last_feature_layer"],
+            feature_shape=export_payload["feature_shape"],
+            opset_version=int(export_payload.get("opset_version", args.opset)),
+            variant_results=variant_results,
+            scaler=scaler,
+            operating_threshold=threshold,
+            target_specificity=float(calib_data.get("target_specificity", cfg.evaluation.target_specificity)),
+            gate=gate,
+            retinal_check=retinal_check,
+            recommended=recommended,
+            max_auc_drop=target_max_drop,
+            df_q=df_q,
+        )
+        save_text_atomic(json.dumps(model_card, indent=2), report_dir / "model_card.json")
+        print(f"✓ Refreshed model card : {report_dir / 'model_card.json'}")
+        return
+
     ckpt_path, ckpt_meta, img_size = resolve_checkpoint_and_size(
         run_name=run_name,
         ckpt_arg_str=args.ckpt,
@@ -585,37 +759,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         or cfg.model.backbone
     )
 
-    report_dir = pathlib.Path(args.report_dir) if args.report_dir else pathlib.Path(cfg.output.reports) / run_name
-    report_dir.mkdir(parents=True, exist_ok=True)
     onnx_dir = pathlib.Path(args.output_dir) if args.output_dir else pathlib.Path(cfg.output.checkpoints) / run_name / "onnx"
     onnx_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Calibration & Quality Gate (frozen on eyepacs_val ONLY)
-    calib_file = report_dir / "calibration.json"
-    if not calib_file.exists():
-        raise FileNotFoundError(
-            f"Calibration file not found: {calib_file}. Please run scripts/evaluate.py first."
-        )
-    with open(calib_file, "r", encoding="utf-8") as f:
-        calib_data = json.load(f)
-    threshold = float(calib_data["operating_threshold"])
-    scaler = PlattScaler(slope=float(calib_data["slope"]), intercept=float(calib_data["intercept"]))
-    scaler.is_fitted = True
-
-    gate: Optional[QualityGate] = None
-    retinal_check: Optional[RetinalImageCheck] = None
-    gate_file = report_dir / "quality" / "quality_gate.json"
-    if gate_file.exists():
-        with open(gate_file, "r", encoding="utf-8") as f:
-            gate = QualityGate.from_dict(json.load(f))
-    val_q_csv = report_dir / "quality" / "eyepacs_val_quality.csv"
-    df_q: Optional[pd.DataFrame] = None
-    if val_q_csv.exists():
-        df_q = pd.read_csv(val_q_csv)
-    if (gate is None or not gate.noise_thresholds) and df_q is not None and "noise_sigma" in df_q.columns:
-        gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(df_q)
-    if df_q is not None and {"retina_fill_fraction", "rg_ratio", "rb_ratio", "mean_brightness"}.issubset(df_q.columns):
-        retinal_check = RetinalImageCheck().fit(df_q)
 
     # 2. Validation, Calibration (200), and Stratified Test (5000) Datasets
     df_val = _load_split_with_report_fallback("eyepacs_val.csv", report_dir / "eyepacs_val_predictions.csv", cfg)
@@ -904,6 +1049,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         retinal_check=retinal_check,
         recommended=recommended,
         max_auc_drop=target_max_drop,
+        df_q=df_q,
     )
     save_text_atomic(json.dumps(model_card, indent=2), report_dir / "model_card.json")
 
