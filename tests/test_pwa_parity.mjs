@@ -241,10 +241,16 @@ function runOfflineAssetsAndUITests(cv) {
 
 async function runRealDataParityAndAuc(cv, args) {
   let ort;
+  let usingWasmFallback = false;
   try {
     ort = require("onnxruntime-node");
   } catch {
     ort = require(path.join(APP_DIR, "vendor", "ort", "ort.wasm.min.js"));
+    usingWasmFallback = true;
+  }
+  if (usingWasmFallback && ort?.env?.wasm) {
+    ort.env.wasm.wasmPaths = path.join(APP_DIR, "vendor", "ort") + path.sep;
+    ort.env.wasm.numThreads = 1;
   }
   const { execFileSync } = await import("node:child_process");
 
@@ -295,7 +301,7 @@ print(json.dumps(out))
     const pyTensor = BasiraPreprocess.toTensorAndNormalize(pyBytes, size, mean, std);
     const jsRgb = BasiraPreprocess.cropAndEnhance(cv, pyBytes, size, size, 3, {
       size,
-      applyClahe: false, // cached PNG already has Stage-1 applied; test border/pad/resize/zeroing parity
+      applyClahe: false, // cached PNG already has Stage-1 applied; re-running cropBlackBorders erodes outer edge
     });
     const jsTensor = BasiraPreprocess.toTensorAndNormalize(jsRgb, size, mean, std);
     for (let k = 0; k < jsTensor.length; k++) {
@@ -304,49 +310,102 @@ print(json.dumps(out))
     totalElems += jsTensor.length;
   }
   const meanAbsDiff = totalAbsDiff / totalElems;
-  console.log(`[PARITY] Mean abs tensor difference (20 images): ${meanAbsDiff.toFixed(6)}`);
+  console.log(`[PARITY] Mean abs tensor difference (20 cached images, re-cropped): ${meanAbsDiff.toFixed(6)}`);
 
-  // 200-image val AUC through JS path + ONNX model
+  // 200-image val AUC + paired Python vs JS logits through ONNX model
   const recFile = card.model?.recommended_file;
   const recPath = recFile ? path.join(APP_DIR, "model", recFile) : null;
-  const modelPath = args.onnx || (recPath && fs.existsSync(recPath) ? recPath : path.join(APP_DIR, "model", "model.onnx"));
-  const sess = await ort.InferenceSession.create(modelPath);
+  const modelPath = path.resolve(
+    args.onnx || (recPath && fs.existsSync(recPath) ? recPath : path.join(APP_DIR, "model", "model.onnx"))
+  );
+  const modelBytes = new Uint8Array(fs.readFileSync(modelPath));
+  const sess = await ort.InferenceSession.create(modelBytes);
   const inputName = sess.inputNames[0];
   const outputName = sess.outputNames[0];
 
-  const allHex = JSON.parse(
+  const pyBatch = JSON.parse(
     execFileSync(
       "python",
       [
         "-c",
         `
-import json, pathlib, sys, numpy as np
+import json, pathlib, sys, numpy as np, onnxruntime as ort
 from PIL import Image
 cdir = pathlib.Path(sys.argv[1])
 ids = json.loads(sys.argv[2])
-print(json.dumps([np.array(Image.open(cdir / "eyepacs_train" / (pathlib.Path(i).stem + ".png")).convert("RGB"), dtype=np.uint8).tobytes().hex() for i in ids]))
+onnx_path = sys.argv[3]
+mean = np.array(json.loads(sys.argv[4]), dtype=np.float32).reshape(1, 3, 1, 1)
+std = np.array(json.loads(sys.argv[5]), dtype=np.float32).reshape(1, 3, 1, 1)
+
+sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+in_name = sess.get_inputs()[0].name
+out_name = sess.get_outputs()[0].name
+
+hex_list = []
+py_logits = []
+for i in ids:
+    arr = np.array(Image.open(cdir / "eyepacs_train" / (pathlib.Path(i).stem + ".png")).convert("RGB"), dtype=np.uint8)
+    hex_list.append(arr.tobytes().hex())
+    x = (arr.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+    x = (x - mean) / std
+    logit = float(np.asarray(sess.run([out_name], {in_name: x})[0]).reshape(-1)[0])
+    py_logits.append(logit)
+print(json.dumps({"hex": hex_list, "py_logits": py_logits}))
 `,
         cacheDir,
         JSON.stringify(rows.map((r) => r.image_id)),
+        modelPath,
+        JSON.stringify(mean),
+        JSON.stringify(std),
       ],
       { maxBuffer: 256 * 1024 * 1024 }
     ).toString("utf8")
   );
 
+  const allHex = pyBatch.hex;
+  const pyLogits = pyBatch.py_logits;
+  const opThreshold = Number(card.calibration.operating_threshold);
+  const slope = Number(card.calibration.slope);
+  const intercept = Number(card.calibration.intercept);
+
   const yTrue = [];
-  const yProb = [];
+  const pyProb = [];
+  const jsProb = [];
+  let sumAbsLogitDiff = 0;
+  let maxAbsLogitDiff = 0;
+  let disagreements = 0;
+
   for (let i = 0; i < rows.length; i++) {
     const rgb = Uint8Array.from(Buffer.from(allHex[i], "hex"));
     const tensorData = BasiraPreprocess.toTensorAndNormalize(rgb, size, mean, std);
     const out = await sess.run({ [inputName]: new ort.Tensor("float32", tensorData, [1, 3, size, size]) });
-    const logit = Number(out[outputName].data[0]);
-    const prob = 1.0 / (1.0 + Math.exp(-(card.calibration.slope * logit + card.calibration.intercept)));
+    const jsLogit = Number(out[outputName].data[0]);
+    const pyLogit = Number(pyLogits[i]);
+
+    const diff = Math.abs(jsLogit - pyLogit);
+    sumAbsLogitDiff += diff;
+    if (diff > maxAbsLogitDiff) maxAbsLogitDiff = diff;
+
+    const pPy = 1.0 / (1.0 + Math.exp(-(slope * pyLogit + intercept)));
+    const pJs = 1.0 / (1.0 + Math.exp(-(slope * jsLogit + intercept)));
+    if ((pPy >= opThreshold) !== (pJs >= opThreshold)) {
+      disagreements++;
+    }
+
     yTrue.push(rows[i].grade >= 2 ? 1 : 0);
-    yProb.push(prob);
+    pyProb.push(pPy);
+    jsProb.push(pJs);
   }
-  const auc = computeRocAuc(yTrue, yProb);
-  console.log(`[AUC] 200 eyepacs_val images through JS path: ${auc.toFixed(4)}`);
-  assert.ok(auc > 0.75, `Expected val AUC > 0.75, got ${auc}`);
+
+  const pyAuc = computeRocAuc(yTrue, pyProb);
+  const jsAuc = computeRocAuc(yTrue, jsProb);
+  const meanAbsLogitDiff = sumAbsLogitDiff / rows.length;
+
+  console.log(`[AUC] Python AUC (200 eyepacs_val): ${pyAuc.toFixed(4)}`);
+  console.log(`[AUC] JS AUC     (200 eyepacs_val): ${jsAuc.toFixed(4)}`);
+  console.log(`[PARITY] Mean |logit diff|: ${meanAbsLogitDiff.toFixed(6)} | Max |logit diff|: ${maxAbsLogitDiff.toFixed(6)}`);
+  console.log(`[PARITY] Refer/no-refer disagreements @ threshold ${opThreshold.toFixed(4)}: ${disagreements} / ${rows.length}`);
+  assert.ok(jsAuc > 0.75, `Expected JS val AUC > 0.75, got ${jsAuc}`);
 }
 
 const cv = await BasiraPreprocess.resolveOpenCV(cvRaw);
