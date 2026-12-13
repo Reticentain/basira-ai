@@ -43,7 +43,15 @@ from basira.data.dataset import resolve_cache_source
 from basira.data.loaders import read_split_csv
 from basira.eval.inference import find_split_file
 from basira.eval.quality import QualityGate, compute_image_quality_metrics
-from basira.utils.io import save_text_atomic
+
+
+def save_text_atomic(content: str, path: pathlib.Path) -> None:
+    """Write text atomically via a temporary file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".tmp_{os.getpid()}_{path.name}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, path)
 
 
 DATASET_SPECS: list[tuple[str, str, int]] = [
