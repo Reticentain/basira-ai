@@ -51,6 +51,8 @@ from basira.models.backbone import resolve_timm_backbone_name
 from basira.models.export import (
     convert_onnx_fp32_to_fp16,
     export_model_to_onnx,
+    identify_sensitive_nodes_for_int8,
+    quantize_onnx_dynamic_weights,
     quantize_onnx_static_qdq,
 )
 from scripts.export import resolve_checkpoint_and_size
@@ -83,6 +85,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0, help="DataLoader workers.")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory to store exported .onnx variants.")
     parser.add_argument("--report-dir", type=str, default=None, help="Report directory (default: cfg.output.reports/<run>).")
+    parser.add_argument(
+        "--int8-mode",
+        type=str,
+        default="auto",
+        choices=["auto", "baseline", "percentile", "entropy", "exclude_sensitive", "qoperator", "dynamic", "all"],
+        help="INT8 quantization strategy: 'auto' tries percentile -> entropy -> exclude_sensitive -> qoperator+dynamic and stops once AUC drop <= 0.02.",
+    )
     parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="Config overrides.")
     return parser.parse_args(argv)
 
@@ -176,6 +185,131 @@ def compute_variant_eval_metrics(
     return {"auc": auc, "sensitivity": sens, "specificity": spec}
 
 
+def _is_int8_variant_name(name: str) -> bool:
+    return name.lower().startswith("int8")
+
+
+def _variant_passes_auc_drop(v_data: dict[str, Any], max_auc_drop: float = 0.02) -> bool:
+    val_m = v_data.get("eyepacs_val") or {}
+    tst_m = v_data.get("eyepacs_test_5k") or {}
+    val_auc = val_m.get("auc")
+    tst_auc = tst_m.get("auc")
+    val_drop = val_m.get("auc_drop")
+    tst_drop = tst_m.get("auc_drop")
+    if val_auc is None or tst_auc is None or val_drop is None or tst_drop is None:
+        return False
+    if not (np.isfinite(val_auc) and np.isfinite(tst_auc) and np.isfinite(val_drop) and np.isfinite(tst_drop)):
+        return False
+    if float(val_drop) > max_auc_drop or float(tst_drop) > max_auc_drop:
+        return False
+    calib_drop = v_data.get("calib_200_auc_drop")
+    if calib_drop is not None and (not np.isfinite(calib_drop) or float(calib_drop) > max_auc_drop):
+        return False
+    return True
+
+
+def select_recommended_model(
+    variant_results: dict[str, dict[str, Any]],
+    max_auc_drop: float = 0.02,
+    target_max_size_mb: float = 15.0,
+    int8_attempts: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """
+    Select the recommended ONNX model for model_card.json:
+      - Pick the best INT8 variant ONLY if it satisfies AUC drop <= max_auc_drop
+        (and size <= target_max_size_mb when size is known).
+      - Otherwise fall back to fp16 (or fp32 if fp16 is absent).
+    """
+    passing_int8: list[tuple[float, float, str, dict[str, Any]]] = []
+
+    candidates: dict[str, dict[str, Any]] = {}
+    for k, v in variant_results.items():
+        if _is_int8_variant_name(k):
+            candidates[k] = v
+    if int8_attempts:
+        for att in int8_attempts:
+            k = str(att.get("variant", ""))
+            if k and _is_int8_variant_name(k) and k not in candidates:
+                candidates[k] = att
+
+    for v_name, v_data in candidates.items():
+        if not _variant_passes_auc_drop(v_data, max_auc_drop=max_auc_drop):
+            continue
+        size_mb = v_data.get("size_mb")
+        if size_mb is not None and float(size_mb) > target_max_size_mb:
+            continue
+        val_drop = float(v_data["eyepacs_val"]["auc_drop"])
+        tst_drop = float(v_data["eyepacs_test_5k"]["auc_drop"])
+        score_drop = max(val_drop, tst_drop)
+        sz_val = float(size_mb) if size_mb is not None else 9999.0
+        passing_int8.append((score_drop, sz_val, v_name, v_data))
+
+    if passing_int8:
+        passing_int8.sort(key=lambda t: (t[0], t[1]))
+        _, _, best_name, best_data = passing_int8[0]
+        onnx_p = best_data.get("onnx_path") or ""
+        fname = pathlib.Path(onnx_p).name if onnx_p else f"{best_name}.onnx"
+        return {
+            "variant": best_name,
+            "file": fname,
+            "path": onnx_p,
+            "app_model_path": f"model/{fname}",
+            "is_int8": True,
+            "reason": f"INT8 variant '{best_name}' met AUC drop <= {max_auc_drop:.2f} on val and test-5k.",
+        }
+
+    # Fallback: fp16 (never recommend a broken int8)
+    for fb in ("fp16", "fp32"):
+        if fb in variant_results:
+            fb_data = variant_results[fb]
+            onnx_p = fb_data.get("onnx_path") or ""
+            fname = pathlib.Path(onnx_p).name if onnx_p else f"{fb}.onnx"
+            return {
+                "variant": fb,
+                "file": fname,
+                "path": onnx_p,
+                "app_model_path": f"model/{fname}",
+                "is_int8": False,
+                "reason": (
+                    f"All INT8 variants failed AUC drop <= {max_auc_drop:.2f}; "
+                    f"recommending {fb} ({fname}). Quantisation-aware fine-tuning (QAT) is out of scope."
+                ),
+            }
+
+    return {
+        "variant": None,
+        "file": None,
+        "path": None,
+        "app_model_path": None,
+        "is_int8": False,
+        "reason": "No ONNX variant available.",
+    }
+
+
+def validate_recommended_model(
+    recommended: dict[str, Any],
+    variant_results: dict[str, dict[str, Any]],
+    max_auc_drop: float = 0.02,
+) -> None:
+    """
+    Safety guard: raise ValueError if an INT8 variant with AUC drop > max_auc_drop
+    is marked as the recommended model.
+    """
+    rec_name = recommended.get("variant")
+    if not rec_name or not _is_int8_variant_name(str(rec_name)):
+        return
+    v_data = variant_results.get(str(rec_name))
+    if v_data is None:
+        raise ValueError(f"Recommended INT8 variant '{rec_name}' not found in variant_results.")
+    if not _variant_passes_auc_drop(v_data, max_auc_drop=max_auc_drop):
+        val_drop = (v_data.get("eyepacs_val") or {}).get("auc_drop")
+        tst_drop = (v_data.get("eyepacs_test_5k") or {}).get("auc_drop")
+        raise ValueError(
+            f"Refusing to recommend broken INT8 variant '{rec_name}': "
+            f"val_drop={val_drop}, test_drop={tst_drop} exceeds max_auc_drop={max_auc_drop:.2f}."
+        )
+
+
 def build_model_card(
     run_name: str,
     backbone: str,
@@ -189,8 +323,14 @@ def build_model_card(
     target_specificity: float,
     gate: Optional[QualityGate],
     retinal_check: Optional[RetinalImageCheck] = None,
+    recommended: Optional[dict[str, Any]] = None,
+    max_auc_drop: float = 0.02,
 ) -> dict[str, Any]:
     """Build app-ready model_card.json payload."""
+    if recommended is None:
+        recommended = select_recommended_model(variant_results, max_auc_drop=max_auc_drop)
+    validate_recommended_model(recommended, variant_results, max_auc_drop=max_auc_drop)
+
     img_size = int(cfg.image.size)
     cache_tag = compute_cache_tag(cfg)
 
@@ -278,8 +418,13 @@ def build_model_card(
             "outputs": ["logit", "last_features"],
             "last_feature_layer": last_feature_layer,
             "feature_shape": feature_shape,
+            "recommended_variant": recommended.get("variant"),
+            "recommended_file": recommended.get("file"),
+            "app_model_path": recommended.get("app_model_path"),
+            "recommendation_reason": recommended.get("reason"),
             "artifacts": artifacts,
         },
+        "recommended_model": recommended,
         "input": {
             "size": img_size,
             "height": img_size,
@@ -339,8 +484,8 @@ def generate_export_report_markdown(payload: dict[str, Any]) -> str:
         "|:---|---:|:---:|---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
     ]
 
-    for v_name in ("pytorch_fp32", "fp32", "fp16", "int8_qdq"):
-        if v_name not in variants:
+    for v_name in list(variants.keys()):
+        if v_name not in ("pytorch_fp32", "fp32", "fp16") and not _is_int8_variant_name(v_name):
             continue
         v = variants[v_name]
         val_m = v["eyepacs_val"]
@@ -351,18 +496,63 @@ def generate_export_report_markdown(payload: dict[str, Any]) -> str:
         val_drop = val_m.get("auc_drop", 0.0)
         tst_drop = tst_m.get("auc_drop", 0.0)
         all_ok = "PASS" if v.get("all_targets_met") else ("REF" if v_name == "pytorch_fp32" else "FAIL")
+        rec_tag = " **[RECOMMENDED]**" if payload.get("recommended_model", {}).get("variant") == v_name else ""
 
         lines.append(
-            f"| `{v_name}` | `{sz}` | {sz_ok} | `{diff_str}` | "
+            f"| `{v_name}`{rec_tag} | `{sz}` | {sz_ok} | `{diff_str}` | "
             f"`{val_m['auc']:.4f}` | `{val_drop:+.4f}` | `{val_m['sensitivity']:.4f}` | `{val_m['specificity']:.4f}` | "
             f"`{tst_m['auc']:.4f}` | `{tst_drop:+.4f}` | `{tst_m['sensitivity']:.4f}` | `{tst_m['specificity']:.4f}` | **{all_ok}** |"
         )
 
+    int8_attempts = payload.get("int8_attempts") or []
+    if int8_attempts:
+        rec_var = payload.get("recommended_model", {}).get("variant")
+        lines.extend([
+            "",
+            "### INT8 Quantization Attempts",
+            "",
+            "| Attempt | Method / Format | Calib N | Size (MB) | Calib (200) AUC | Val AUC | Val Drop | Test (5k) AUC | Test Drop | Max |Δ Logit| | Status |",
+            "|:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+        ])
+        for att in int8_attempts:
+            v_name = att["variant"]
+            mark = " **[RECOMMENDED]**" if rec_var == v_name else ""
+            val_m = att.get("eyepacs_val") or {}
+            tst_m = att.get("eyepacs_test_5k") or {}
+            c_auc = att.get("calib_200_auc")
+            c_auc_s = f"`{c_auc:.4f}`" if c_auc is not None else "—"
+            v_auc_s = f"`{val_m['auc']:.4f}`" if val_m.get("auc") is not None else "—"
+            v_drop_s = f"`{val_m['auc_drop']:+.4f}`" if val_m.get("auc_drop") is not None else "—"
+            t_auc_s = f"`{tst_m['auc']:.4f}`" if tst_m.get("auc") is not None else "—"
+            t_drop_s = f"`{tst_m['auc_drop']:+.4f}`" if tst_m.get("auc_drop") is not None else "—"
+            sz_s = f"`{att['size_mb']:.2f}`" if att.get("size_mb") is not None else "—"
+            diff_s = f"`{att['max_abs_logit_diff']:.6f}`" if att.get("max_abs_logit_diff") is not None else "—"
+            status = "**PASS**" if att.get("passed") else "**FAIL**"
+            lines.append(
+                f"| `{v_name}`{mark} | `{att.get('method_label', '')}` | `{att.get('calib_n', '—')}` | "
+                f"{sz_s} | {c_auc_s} | {v_auc_s} | {v_drop_s} | {t_auc_s} | {t_drop_s} | {diff_s} | {status} |"
+            )
+
+        for att in int8_attempts:
+            if att.get("n_nodes_excluded"):
+                excl = att.get("nodes_excluded") or []
+                lines.append("")
+                lines.append(
+                    f"- **`{att['variant']}` excluded nodes ({att['n_nodes_excluded']}):** "
+                    + ", ".join(f"`{n}`" for n in excl[:25])
+                    + (" ..." if len(excl) > 25 else "")
+                )
+
+    rec = payload.get("recommended_model") or {}
     lines.extend([
+        "",
+        f"### Recommended Model for App (`model_card.json`)",
+        f"- **Selected Variant:** `{rec.get('variant')}` (`{rec.get('file')}`)",
+        f"- **Reason:** {rec.get('reason', '—')}",
         "",
         "### Notes",
         "- `fp16`: IEEE-754 float16 weights validated on ONNXRuntime `CPUExecutionProvider`.",
-        f"- `int8_qdq`: Static QDQ quantization calibrated on `{calib_n}` un-augmented `eyepacs_val` images.",
+        f"- Static INT8 attempts calibrated on un-augmented `eyepacs_val` images (max allowed AUC drop: `{max_drop:.2f}`; QAT is out of scope).",
         "- All sensitivity and specificity numbers use the frozen `eyepacs_val` Platt scaler and operating threshold.",
     ])
     return "\n".join(lines) + "\n"
@@ -441,19 +631,19 @@ def main(argv: Optional[list[str]] = None) -> None:
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
 
+    y_calib = (df_calib["grade"].values >= 2).astype(np.int64)
     y_val = (df_val["grade"].values >= 2).astype(np.int64)
     y_test = (df_test_5k["grade"].values >= 2).astype(np.int64)
 
-    # 3. Export ONNX Variants (FP32, FP16, Static INT8 QDQ)
+    # 3. Export ONNX Variants (FP32, FP16)
     print("=" * 75)
     print(f"Basira AI — Phase 7: ONNX Export & Compression ({run_name})")
-    print(f"Backbone : {backbone} | Input: {img_size}x{img_size} | Opset: {args.opset}")
+    print(f"Backbone : {backbone} | Input: {img_size}x{img_size} | Opset: {args.opset} | INT8 mode: {args.int8_mode}")
     print(f"Val N    : {len(df_val):,} (Calib/Parity N={len(df_calib)}) | Test Sample N={len(df_test_5k):,}")
     print("=" * 75)
 
     fp32_path = onnx_dir / f"{run_name}_fp32.onnx"
     fp16_path = onnx_dir / f"{run_name}_fp16.onnx"
-    int8_path = onnx_dir / f"{run_name}_int8.onnx"
 
     fp32_meta = export_model_to_onnx(
         model=model,
@@ -469,20 +659,12 @@ def main(argv: Optional[list[str]] = None) -> None:
     fp16_meta = convert_onnx_fp32_to_fp16(fp32_path, fp16_path, input_size=(img_size, img_size))
     print(f"✓ Exported FP16     : {fp16_path} ({fp16_meta['actual_onnx_size_mb']:.2f} MB, mode={fp16_meta['fp16_mode']})")
 
-    calib_tensors = [calib_ds[i][0].numpy() for i in range(len(calib_ds))]
-    int8_meta = quantize_onnx_static_qdq(
-        fp32_path=fp32_path,
-        int8_path=int8_path,
-        calibration_samples=calib_tensors,
-        input_name="input",
-    )
-    print(f"✓ Exported INT8 QDQ : {int8_path} ({int8_meta['actual_onnx_size_mb']:.2f} MB)")
-
     # 4. PyTorch Baseline & Parity + Clinical Evaluation
     pt_calib_logits, _ = run_inference(model, calib_loader, device)
     pt_val_logits, _ = run_inference(model, val_loader, device)
     pt_test_logits, _ = run_inference(model, test_loader, device)
 
+    pt_calib_auc = float(compute_auc(y_calib, scaler.predict_proba(pt_calib_logits)))
     pt_val_metrics = compute_variant_eval_metrics(y_val, pt_val_logits, scaler, threshold)
     pt_test_metrics = compute_variant_eval_metrics(y_test, pt_test_logits, scaler, threshold)
     pt_val_metrics["auc_drop"] = 0.0
@@ -502,14 +684,12 @@ def main(argv: Optional[list[str]] = None) -> None:
         }
     }
 
-    for v_name, v_path, v_meta in [
-        ("fp32", fp32_path, fp32_meta),
-        ("fp16", fp16_path, fp16_meta),
-        ("int8_qdq", int8_path, int8_meta),
-    ]:
+    def _eval_onnx_variant(v_name: str, v_path: pathlib.Path, v_meta: dict[str, Any]) -> dict[str, Any]:
         onnx_calib_logits, feat_shape = run_onnx_inference(v_path, calib_loader)
         max_abs_diff = float(np.max(np.abs(onnx_calib_logits - pt_calib_logits)))
         mean_abs_diff = float(np.mean(np.abs(onnx_calib_logits - pt_calib_logits)))
+        calib_auc = float(compute_auc(y_calib, scaler.predict_proba(onnx_calib_logits)))
+        calib_auc_drop = float(pt_calib_auc - calib_auc)
 
         onnx_val_logits, _ = run_onnx_inference(v_path, val_loader)
         onnx_test_logits, _ = run_onnx_inference(v_path, test_loader)
@@ -523,12 +703,14 @@ def main(argv: Optional[list[str]] = None) -> None:
         size_ok = bool(size_mb <= target_max_mb)
         drop_ok = bool(v_val_m["auc_drop"] <= target_max_drop and v_test_m["auc_drop"] <= target_max_drop)
 
-        variant_results[v_name] = {
+        rec = {
             "onnx_path": str(v_path),
             "size_mb": size_mb,
             "size_bytes": int(v_meta["actual_onnx_size_bytes"]),
             "max_abs_logit_diff": max_abs_diff,
             "mean_abs_logit_diff": mean_abs_diff,
+            "calib_200_auc": calib_auc,
+            "calib_200_auc_drop": calib_auc_drop,
             "feature_shape": list(feat_shape) if feat_shape else None,
             "size_target_met": size_ok,
             "auc_drop_target_met": drop_ok,
@@ -538,11 +720,149 @@ def main(argv: Optional[list[str]] = None) -> None:
         }
         print(
             f"  [{v_name}] {size_mb:.2f} MB | max|Δlogit|={max_abs_diff:.5f} | "
+            f"calib200_AUC={calib_auc:.4f} (drop={calib_auc_drop:+.4f}) | "
             f"val_AUC={v_val_m['auc']:.4f} (drop={v_val_m['auc_drop']:+.4f}) | "
             f"test5k_AUC={v_test_m['auc']:.4f} (drop={v_test_m['auc_drop']:+.4f})"
         )
+        return rec
 
-    # 5. Write export_results.json, export_report.md, and model_card.json atomically
+    for v_name, v_path, v_meta in [
+        ("fp32", fp32_path, fp32_meta),
+        ("fp16", fp16_path, fp16_meta),
+    ]:
+        variant_results[v_name] = _eval_onnx_variant(v_name, v_path, v_meta)
+
+    # 5. INT8 Quantization Strategy & Ordered Fallback (--int8-mode)
+    calib_200_tensors = [calib_ds[i][0].numpy() for i in range(len(calib_ds))]
+    calib_500_n = min(len(df_val), max(len(df_calib), 500))
+    df_calib_500 = select_stratified_sample(df_val, sample_size=calib_500_n, seed=args.seed)
+    calib_500_ds = CachedFundusDataset(df_calib_500, cfg=cfg, train=False, task="referable", check_files=True)
+    calib_500_tensors = [calib_500_ds[i][0].numpy() for i in range(len(calib_500_ds))]
+
+    mode = args.int8_mode.strip().lower()
+    if mode == "auto":
+        plan = ["percentile", "entropy", "exclude_sensitive", "qoperator", "dynamic"]
+    elif mode == "all":
+        plan = ["baseline", "percentile", "entropy", "exclude_sensitive", "qoperator", "dynamic"]
+    else:
+        plan = [mode]
+
+    int8_attempts: list[dict[str, Any]] = []
+    sensitive_nodes_cache: Optional[list[str]] = None
+    stopped_early = False
+
+    for step in plan:
+        if stopped_early:
+            break
+
+        if step == "baseline":
+            v_key = "int8_qdq"
+            out_p = onnx_dir / f"{run_name}_int8.onnx"
+            method_label = "QDQ / MinMax / per_channel=True"
+            c_n = len(calib_200_tensors)
+            meta = quantize_onnx_static_qdq(
+                fp32_path=fp32_path,
+                int8_path=out_p,
+                calibration_samples=calib_200_tensors,
+                input_name="input",
+            )
+        elif step == "percentile":
+            v_key = "int8_percentile"
+            out_p = onnx_dir / f"{run_name}_int8_percentile.onnx"
+            method_label = "QDQ / Percentile(99.99) / per_channel=True"
+            c_n = len(calib_500_tensors)
+            meta = quantize_onnx_static_qdq(
+                fp32_path=fp32_path,
+                int8_path=out_p,
+                calibration_samples=calib_500_tensors,
+                input_name="input",
+                per_channel=True,
+                calibrate_method="Percentile",
+                percentile=99.99,
+            )
+        elif step == "entropy":
+            v_key = "int8_entropy"
+            out_p = onnx_dir / f"{run_name}_int8_entropy.onnx"
+            method_label = "QDQ / Entropy / per_channel=True"
+            c_n = len(calib_500_tensors)
+            meta = quantize_onnx_static_qdq(
+                fp32_path=fp32_path,
+                int8_path=out_p,
+                calibration_samples=calib_500_tensors,
+                input_name="input",
+                per_channel=True,
+                calibrate_method="Entropy",
+            )
+        elif step == "exclude_sensitive":
+            v_key = "int8_exclude_sensitive"
+            out_p = onnx_dir / f"{run_name}_int8_exclude_sensitive.onnx"
+            method_label = "QDQ / Percentile(99.99) / exclude SE+stem+head"
+            c_n = len(calib_500_tensors)
+            if sensitive_nodes_cache is None:
+                sensitive_nodes_cache = identify_sensitive_nodes_for_int8(fp32_path)
+            meta = quantize_onnx_static_qdq(
+                fp32_path=fp32_path,
+                int8_path=out_p,
+                calibration_samples=calib_500_tensors,
+                input_name="input",
+                per_channel=True,
+                calibrate_method="Percentile",
+                percentile=99.99,
+                nodes_to_exclude=sensitive_nodes_cache,
+            )
+        elif step == "qoperator":
+            v_key = "int8_qoperator"
+            out_p = onnx_dir / f"{run_name}_int8_qoperator.onnx"
+            method_label = "QOperator / Percentile(99.99) / per_channel=True"
+            c_n = len(calib_500_tensors)
+            meta = quantize_onnx_static_qdq(
+                fp32_path=fp32_path,
+                int8_path=out_p,
+                calibration_samples=calib_500_tensors,
+                input_name="input",
+                per_channel=True,
+                calibrate_method="Percentile",
+                percentile=99.99,
+                quant_format="QOperator",
+            )
+        elif step == "dynamic":
+            v_key = "int8_dynamic"
+            out_p = onnx_dir / f"{run_name}_int8_dynamic.onnx"
+            method_label = "DynamicWeights (MatMul/Gemm/Conv)"
+            c_n = 0
+            meta = quantize_onnx_dynamic_weights(
+                fp32_path=fp32_path,
+                int8_path=out_p,
+                input_size=(img_size, img_size),
+            )
+        else:
+            continue
+
+        rec = _eval_onnx_variant(v_key, out_p, meta)
+        passed = _variant_passes_auc_drop(rec, max_auc_drop=target_max_drop)
+        rec["method_label"] = method_label
+        rec["calib_n"] = c_n
+        rec["passed"] = passed
+        rec["n_nodes_excluded"] = int(meta.get("n_nodes_excluded", 0))
+        rec["nodes_excluded"] = list(meta.get("nodes_excluded", []))
+        variant_results[v_key] = rec
+        int8_attempts.append({"variant": v_key, **rec})
+
+        # Stop early in 'auto' mode once drop <= 0.02 is confirmed on calib_200, val, and test_5k
+        # (run dynamic alongside qoperator if step 4 was reached so comparison is always reported)
+        if mode == "auto" and passed and step != "qoperator":
+            stopped_early = True
+
+    recommended = select_recommended_model(
+        variant_results=variant_results,
+        max_auc_drop=target_max_drop,
+        target_max_size_mb=target_max_mb,
+        int8_attempts=int8_attempts,
+    )
+    validate_recommended_model(recommended, variant_results, max_auc_drop=target_max_drop)
+    print(f"\n★ Recommended model: {recommended.get('variant')} ({recommended.get('file')}) — {recommended.get('reason')}")
+
+    # 6. Write export_results.json, export_report.md, and model_card.json atomically
     export_payload = {
         "run_name": run_name,
         "backbone": backbone,
@@ -555,10 +875,13 @@ def main(argv: Optional[list[str]] = None) -> None:
         "calib_n": len(df_calib),
         "test_sample_n": len(df_test_5k),
         "seed": int(args.seed),
+        "int8_mode": mode,
         "targets": {
             "target_max_size_mb": target_max_mb,
             "target_max_auc_drop": target_max_drop,
         },
+        "recommended_model": recommended,
+        "int8_attempts": int8_attempts,
         "variants": variant_results,
     }
     save_text_atomic(json.dumps(export_payload, indent=2), report_dir / "export_results.json")
@@ -579,6 +902,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         target_specificity=float(calib_data.get("target_specificity", cfg.evaluation.target_specificity)),
         gate=gate,
         retinal_check=retinal_check,
+        recommended=recommended,
+        max_auc_drop=target_max_drop,
     )
     save_text_atomic(json.dumps(model_card, indent=2), report_dir / "model_card.json")
 

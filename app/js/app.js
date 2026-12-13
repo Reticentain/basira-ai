@@ -425,7 +425,15 @@
     window.ort.env.wasm.numThreads = 1;
 
     try {
-      const modelResp = await fetch("./model/model.onnx");
+      const recPath = state.modelCard?.model?.app_model_path
+        ? "./" + state.modelCard.model.app_model_path.replace(/^\.?\//, "")
+        : state.modelCard?.model?.recommended_file
+          ? `./model/${state.modelCard.model.recommended_file}`
+          : "./model/model.onnx";
+      let modelResp = await fetch(recPath);
+      if (!modelResp.ok && recPath !== "./model/model.onnx") {
+        modelResp = await fetch("./model/model.onnx");
+      }
       if (modelResp.ok) {
         const modelBuf = await modelResp.arrayBuffer();
         state.session = await window.ort.InferenceSession.create(new Uint8Array(modelBuf), {

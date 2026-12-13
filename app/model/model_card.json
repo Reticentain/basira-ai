@@ -8,9 +8,12 @@
     "outputs": ["logit", "last_features"],
     "last_feature_layer": "conv_head",
     "feature_shape": [8, 8],
+    "recommended_variant": "fp16",
+    "recommended_file": "b0_referable_augrobust_s42_fp16.onnx",
+    "app_model_path": "model/b0_referable_augrobust_s42_fp16.onnx",
     "artifacts": {
-      "int8_qdq": {
-        "path": "model/model.onnx"
+      "fp16": {
+        "path": "model/b0_referable_augrobust_s42_fp16.onnx"
       }
     }
   },

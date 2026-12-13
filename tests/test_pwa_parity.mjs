@@ -307,7 +307,9 @@ print(json.dumps(out))
   console.log(`[PARITY] Mean abs tensor difference (20 images): ${meanAbsDiff.toFixed(6)}`);
 
   // 200-image val AUC through JS path + ONNX model
-  const modelPath = args.onnx || path.join(APP_DIR, "model", "model.onnx");
+  const recFile = card.model?.recommended_file;
+  const recPath = recFile ? path.join(APP_DIR, "model", recFile) : null;
+  const modelPath = args.onnx || (recPath && fs.existsSync(recPath) ? recPath : path.join(APP_DIR, "model", "model.onnx"));
   const sess = await ort.InferenceSession.create(modelPath);
   const inputName = sess.inputNames[0];
   const outputName = sess.outputNames[0];

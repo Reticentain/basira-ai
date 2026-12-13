@@ -214,6 +214,7 @@ class TestONNXExportAndParity:
             "--calib-n", "8",
             "--test-sample-size", "10",
             "--batch-size", "4",
+            "--int8-mode", "baseline",
         ])
 
         onnx_dir = ckpt_dir / "onnx"
@@ -245,3 +246,147 @@ class TestONNXExportAndParity:
         assert card["quality_gate"]["noise_sigma_threshold"] == pytest.approx(gate.noise_thresholds["reject_5%"])
         assert "Stage 1:" in card["preprocessing"]["description"]
         assert "Stage 2:" in card["preprocessing"]["description"]
+        assert card["model"]["recommended_variant"] in ("fp16", "int8_qdq")
+        assert card["model"]["recommended_file"] is not None
+        assert card["model"]["app_model_path"] is not None
+
+    def test_broken_int8_never_recommended_and_raises_if_forced(self):
+        """A broken INT8 (AUC drop > 0.02) must never be recommended and must raise if forced."""
+        from types import SimpleNamespace
+        from basira.eval.calibration import PlattScaler
+        from scripts.export_onnx import (
+            build_model_card,
+            select_recommended_model,
+            validate_recommended_model,
+        )
+
+        variant_results = {
+            "fp32": {
+                "onnx_path": "checkpoints/run/onnx/run_fp32.onnx",
+                "size_mb": 16.0,
+                "eyepacs_val": {"auc": 0.9226, "auc_drop": 0.0, "sensitivity": 0.85, "specificity": 0.90},
+                "eyepacs_test_5k": {"auc": 0.9180, "auc_drop": 0.0, "sensitivity": 0.84, "specificity": 0.90},
+            },
+            "fp16": {
+                "onnx_path": "checkpoints/run/onnx/run_fp16.onnx",
+                "size_mb": 8.1,
+                "eyepacs_val": {"auc": 0.9225, "auc_drop": 0.0001, "sensitivity": 0.85, "specificity": 0.90},
+                "eyepacs_test_5k": {"auc": 0.9179, "auc_drop": 0.0001, "sensitivity": 0.84, "specificity": 0.90},
+            },
+            "int8_qdq": {
+                "onnx_path": "checkpoints/run/onnx/run_int8.onnx",
+                "size_mb": 4.4,
+                "eyepacs_val": {"auc": 0.6875, "auc_drop": 0.2351, "sensitivity": 0.40, "specificity": 0.85},
+                "eyepacs_test_5k": {"auc": 0.6810, "auc_drop": 0.2370, "sensitivity": 0.39, "specificity": 0.85},
+            },
+        }
+
+        rec = select_recommended_model(variant_results, max_auc_drop=0.02, target_max_size_mb=15.0)
+        assert rec["variant"] == "fp16"
+        assert rec["file"] == "run_fp16.onnx"
+        assert rec["is_int8"] is False
+
+        cfg = SimpleNamespace(
+            image=SimpleNamespace(
+                size=256,
+                channels=3,
+                mean=[0.485, 0.456, 0.406],
+                std=[0.229, 0.224, 0.225],
+                apply_border_crop=True,
+                apply_clahe=True,
+                clahe_clip_limit=2.0,
+                clahe_tile_grid=[8, 8],
+            )
+        )
+        scaler = PlattScaler(slope=1.0, intercept=0.0)
+        scaler.is_fitted = True
+
+        card = build_model_card(
+            run_name="run",
+            backbone="efficientnet_b0",
+            cfg=cfg,
+            last_feature_layer="conv_head",
+            feature_shape=[1280, 8, 8],
+            opset_version=17,
+            variant_results=variant_results,
+            scaler=scaler,
+            operating_threshold=0.2785,
+            target_specificity=0.90,
+            gate=None,
+        )
+        assert card["model"]["recommended_variant"] == "fp16"
+        assert card["model"]["recommended_file"] == "run_fp16.onnx"
+
+        # Forcing broken INT8 must fail validation and build_model_card
+        broken_rec = {"variant": "int8_qdq", "file": "run_int8.onnx", "is_int8": True}
+        with pytest.raises(ValueError, match="broken INT8"):
+            validate_recommended_model(broken_rec, variant_results, max_auc_drop=0.02)
+        with pytest.raises(ValueError, match="broken INT8"):
+            build_model_card(
+                run_name="run",
+                backbone="efficientnet_b0",
+                cfg=cfg,
+                last_feature_layer="conv_head",
+                feature_shape=[1280, 8, 8],
+                opset_version=17,
+                variant_results=variant_results,
+                scaler=scaler,
+                operating_threshold=0.2785,
+                target_specificity=0.90,
+                gate=None,
+                recommended=broken_rec,
+            )
+
+    def test_identify_sensitive_nodes_and_quantization_modes(self, tmp_path):
+        """Verify sensitive-node detection, Percentile/Entropy/QOperator, and dynamic weights export."""
+        pytest.importorskip("onnx")
+        ort = pytest.importorskip("onnxruntime")
+        from basira.models.export import (
+            identify_sensitive_nodes_for_int8,
+            quantize_onnx_dynamic_weights,
+        )
+
+        torch.manual_seed(42)
+        model = _TinyFundusNet().eval()
+        fp32_path = tmp_path / "model_fp32.onnx"
+        export_model_to_onnx(
+            model=model,
+            output_path=fp32_path,
+            input_size=(64, 64),
+            opset_version=17,
+            include_features=True,
+            logit_output_name="logit",
+            feature_output_name="last_features",
+        )
+
+        excluded = identify_sensitive_nodes_for_int8(fp32_path)
+        assert isinstance(excluded, list) and len(excluded) >= 1
+
+        rng = np.random.default_rng(11)
+        calib_imgs = [rng.normal(0.0, 0.5, size=(3, 64, 64)).astype(np.float32) for _ in range(12)]
+        probe = np.zeros((1, 3, 64, 64), dtype=np.float32)
+
+        for tag, kwargs in [
+            ("pct", {"calibrate_method": "Percentile", "percentile": 99.99}),
+            ("ent", {"calibrate_method": "Entropy"}),
+            ("excl", {"calibrate_method": "Percentile", "nodes_to_exclude": excluded}),
+            ("qop", {"calibrate_method": "Percentile", "quant_format": "QOperator"}),
+        ]:
+            out_p = tmp_path / f"model_{tag}.onnx"
+            meta = quantize_onnx_static_qdq(
+                fp32_path=fp32_path,
+                int8_path=out_p,
+                calibration_samples=calib_imgs,
+                input_name="input",
+                **kwargs,
+            )
+            assert out_p.exists() and meta["actual_onnx_size_bytes"] > 0
+            sess = ort.InferenceSession(str(out_p), providers=["CPUExecutionProvider"])
+            out = sess.run(None, {"input": probe})
+            assert out[0].shape == (1, 1)
+
+        dyn_p = tmp_path / "model_dyn.onnx"
+        dyn_meta = quantize_onnx_dynamic_weights(fp32_path, dyn_p, input_size=(64, 64))
+        assert dyn_p.exists() and dyn_meta["actual_onnx_size_bytes"] > 0
+        sess_dyn = ort.InferenceSession(str(dyn_p), providers=["CPUExecutionProvider"])
+        assert sess_dyn.run(None, {"input": probe})[0].shape == (1, 1)
