@@ -353,7 +353,11 @@ def load_quality_gate_and_retinal_check(
             f"then re-run `python scripts/export_onnx.py --run-name {run_name} --refresh-card`."
         )
 
-    if df_q is not None and {"retina_fill_fraction", "rg_ratio", "rb_ratio", "mean_brightness"}.issubset(df_q.columns):
+    retinal_file = quality_dir / "retinal_check.json"
+    if retinal_file.exists():
+        with open(retinal_file, "r", encoding="utf-8") as f:
+            retinal_check = RetinalImageCheck.from_dict(json.load(f))
+    elif df_q is not None and {"retina_fill_fraction", "rg_ratio", "rb_ratio", "mean_brightness"}.issubset(df_q.columns):
         retinal_check = RetinalImageCheck().fit(df_q)
 
     return gate, retinal_check, df_q

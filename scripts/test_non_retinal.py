@@ -40,10 +40,21 @@ if str(_REPO_ROOT / "src") not in sys.path:
 from basira.config import apply_overrides, load_config
 from basira.data.cache import cache_path, sync_image_cfg_from_cache_tag
 from basira.data.dataset import resolve_cache_source
+from basira.data.loaders import read_split_csv
 from basira.data.preprocess import crop_and_enhance, to_tensor_and_normalize
 from basira.eval.calibration import PlattScaler
-from basira.eval.inference import build_and_load_model
+from basira.eval.inference import build_and_load_model, find_split_file
+from basira.eval.metrics import wilson_score_interval
 from basira.eval.quality import QualityGate, RetinalImageCheck, compute_image_quality_metrics
+
+
+FUNDUS_DATASETS: list[tuple[str, str]] = [
+    ("eyepacs_val", "eyepacs_val.csv"),
+    ("eyepacs_test", "eyepacs_test.csv"),
+    ("aptos_deduped", "aptos_deduped.csv"),
+    ("messidor2_test", "messidor2_test.csv"),
+    ("idrid_test", "idrid_test.csv"),
+]
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -111,34 +122,124 @@ def load_folder_images(images_dir: pathlib.Path) -> list[tuple[str, str, np.ndar
     return items
 
 
-def build_val_metrics_dataframe(report_dir: pathlib.Path, cfg: Any) -> pd.DataFrame:
-    """Load or compute eyepacs_val quality metrics (strictly on eyepacs_val only)."""
-    val_q_csv = report_dir / "quality" / "eyepacs_val_quality.csv"
-    if val_q_csv.exists():
-        df_q = pd.read_csv(val_q_csv)
-        if {"noise_sigma", "rg_ratio", "rb_ratio", "retina_fill_fraction"}.issubset(df_q.columns):
-            if "corner_black_fraction" not in df_q.columns:
-                df_q = df_q.copy()
-                df_q["corner_black_fraction"] = 1.0
+def load_dataset_metrics_dataframe(
+    dataset_name: str,
+    split_filename: str,
+    report_dir: pathlib.Path,
+    cfg: Any,
+) -> Optional[pd.DataFrame]:
+    """Load or compute quality metrics (including corner_black_fraction) for a fundus split."""
+    req_cols = {"retina_fill_fraction", "rg_ratio", "rb_ratio", "mean_brightness", "corner_black_fraction"}
+    q_csv = report_dir / "quality" / f"{dataset_name}_quality.csv"
+    if q_csv.exists():
+        df_q = pd.read_csv(q_csv)
+        if req_cols.issubset(df_q.columns):
             return df_q
 
-    val_pred_csv = report_dir / "eyepacs_val_predictions.csv"
-    if not val_pred_csv.exists():
-        raise FileNotFoundError(
-            f"Neither '{val_q_csv}' nor '{val_pred_csv}' found to fit eyepacs_val checks."
-        )
-    df_preds = pd.read_csv(val_pred_csv)
-    rows = []
-    for _, row in df_preds.iterrows():
+    pred_csv = report_dir / f"{dataset_name}_predictions.csv"
+    df_split: Optional[pd.DataFrame] = None
+    if pred_csv.exists():
+        df_split = read_split_csv(pred_csv)
+    else:
+        try:
+            df_split = read_split_csv(find_split_file(split_filename, cfg))
+        except FileNotFoundError:
+            return None
+
+    rows: list[dict[str, float]] = []
+    for _, row in df_split.iterrows():
         iid = str(row["image_id"]).strip()
-        src = resolve_cache_source(str(row.get("source", "eyepacs_val")))
+        src = resolve_cache_source(str(row.get("source", dataset_name)))
         cp = cache_path(src, iid, cfg)
         if cp.exists():
             with Image.open(cp) as pimg:
                 rows.append(compute_image_quality_metrics(np.array(pimg.convert("RGB"))))
     if not rows:
-        raise RuntimeError("No cached eyepacs_val images found to fit RetinalImageCheck.")
+        return None
     return pd.DataFrame(rows)
+
+
+def build_val_metrics_dataframe(report_dir: pathlib.Path, cfg: Any) -> pd.DataFrame:
+    """Load or compute eyepacs_val quality metrics (strictly on eyepacs_val only)."""
+    df_q = load_dataset_metrics_dataframe("eyepacs_val", "eyepacs_val.csv", report_dir, cfg)
+    if df_q is None:
+        raise FileNotFoundError(
+            f"Could not load or compute eyepacs_val quality metrics in '{report_dir}'."
+        )
+    return df_q
+
+
+def evaluate_fundus_datasets_retinal_check(
+    dataset_dfs: dict[str, pd.DataFrame],
+    retinal_check: RetinalImageCheck,
+) -> list[dict[str, Any]]:
+    """Compute false-reject rate, Wilson 95% CI, and per-rule counts across fundus datasets."""
+    rows_out: list[dict[str, Any]] = []
+    for ds_name, df_ds in dataset_dfs.items():
+        n = len(df_ds)
+        n_rej = 0
+        rule_counts = {"fill": 0, "rg": 0, "rb": 0, "brightness": 0, "corners": 0}
+        for _, row in df_ds.iterrows():
+            res = retinal_check.check_single(row.to_dict())
+            if res["rejected"]:
+                n_rej += 1
+                reasons = set(res["reasons"])
+                if "retina_fill_fraction" in reasons:
+                    rule_counts["fill"] += 1
+                if "rg_ratio" in reasons:
+                    rule_counts["rg"] += 1
+                if "rb_ratio" in reasons:
+                    rule_counts["rb"] += 1
+                if "mean_brightness" in reasons:
+                    rule_counts["brightness"] += 1
+                if "corner_black_fraction" in reasons:
+                    rule_counts["corners"] += 1
+
+        frr = float(n_rej / n) if n > 0 else 0.0
+        ci_lo, ci_hi = wilson_score_interval(n_rej, n, confidence=0.95) if n > 0 else (0.0, 0.0)
+        rows_out.append({
+            "dataset": ds_name,
+            "n": int(n),
+            "n_rejected": int(n_rej),
+            "frr": frr,
+            "ci_low": float(ci_lo),
+            "ci_high": float(ci_hi),
+            "rule_counts": rule_counts,
+        })
+    return rows_out
+
+
+def fit_retinal_check_with_external_guard(
+    df_val_q: pd.DataFrame,
+    dataset_dfs: dict[str, pd.DataFrame],
+    max_external_frr: float = 0.02,
+) -> tuple[RetinalImageCheck, list[dict[str, Any]], RetinalImageCheck, list[dict[str, Any]], bool]:
+    """
+    Fit RetinalImageCheck strictly on eyepacs_val only.
+    If any external dataset has FRR > max_external_frr (2%), relax bounds using
+    eyepacs_val only (never fitting on external sets) and return both baseline & relaxed.
+    """
+    baseline_check = RetinalImageCheck().fit(df_val_q, relax_level=0)
+    baseline_rows = evaluate_fundus_datasets_retinal_check(dataset_dfs, baseline_check)
+
+    def _max_ext_frr(rows: list[dict[str, Any]]) -> float:
+        ext = [r["frr"] for r in rows if r["dataset"] != "eyepacs_val" and r["n"] > 0]
+        return max(ext) if ext else 0.0
+
+    if _max_ext_frr(baseline_rows) <= max_external_frr:
+        return baseline_check, baseline_rows, baseline_check, baseline_rows, False
+
+    best_check = baseline_check
+    best_rows = baseline_rows
+    for lvl in (1, 2):
+        cand_check = RetinalImageCheck().fit(df_val_q, relax_level=lvl)
+        cand_rows = evaluate_fundus_datasets_retinal_check(dataset_dfs, cand_check)
+        best_check = cand_check
+        best_rows = cand_rows
+        if _max_ext_frr(cand_rows) <= max_external_frr:
+            break
+
+    return best_check, best_rows, baseline_check, baseline_rows, True
 
 
 def evaluate_non_retinal_items(
@@ -206,13 +307,32 @@ def evaluate_non_retinal_items(
     return results
 
 
+def _format_fundus_frr_table(rows: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "| Dataset | N | Rejected | False-Reject Rate | Wilson 95% CI | `fill` | `rg` | `rb` | `brightness` | `corners` |",
+        "|:---|---:|---:|---:|:---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        rc = r["rule_counts"]
+        ci_s = f"[{r['ci_low'] * 100.0:.2f}%, {r['ci_high'] * 100.0:.2f}%]"
+        lines.append(
+            f"| `{r['dataset']}` | `{r['n']:,}` | `{r['n_rejected']:,}` | `{r['frr'] * 100.0:.2f}%` | {ci_s} | "
+            f"`{rc['fill']}` | `{rc['rg']}` | `{rc['rb']}` | `{rc['brightness']}` | `{rc['corners']}` |"
+        )
+    return lines
+
+
 def generate_non_retinal_markdown(
     run_name: str,
     val_false_reject_rate: float,
     val_n: int,
     records: list[dict[str, Any]],
+    retinal_check: Optional[RetinalImageCheck] = None,
+    fundus_rows: Optional[list[dict[str, Any]]] = None,
+    baseline_fundus_rows: Optional[list[dict[str, Any]]] = None,
+    was_relaxed: bool = False,
 ) -> str:
-    """Format TC-04 report markdown."""
+    """Format TC-04 report markdown covering (a) fundus FRRs, (b) non-retinal rejection, and (c) bound provenance."""
     n_tot = len(records)
     n_ret_rej = sum(1 for r in records if r["retinal_check_rejected"])
     n_gate_rej = sum(1 for r in records if r["quality_gate_5pct_rejected"])
@@ -221,27 +341,68 @@ def generate_non_retinal_markdown(
     lines = [
         f"# Basira AI — TC-04: Non-Retinal Image Check (`{run_name}`)",
         "",
-        "## Summary",
-        f"- **Non-retinal test images:** `{n_tot}`",
-        f"- **Quality Gate (5% tier) rejection rate:** `{n_gate_rej}/{n_tot}` (`{100.0 * n_gate_rej / max(1, n_tot):.1f}%`)",
-        f"- **RetinalImageCheck rejection rate (`Not a retinal image`):** `{n_ret_rej}/{n_tot}` (`{100.0 * n_ret_rej / max(1, n_tot):.1f}%`)",
-        f"- **Combined rejection rate:** `{n_any_rej}/{n_tot}` (`{100.0 * n_any_rej / max(1, n_tot):.1f}%`)",
-        f"- **`eyepacs_val` RetinalImageCheck false-reject rate:** `{val_false_reject_rate * 100.0:.2f}%` (on `N={val_n:,}` `eyepacs_val` images; fitted strictly on `eyepacs_val`)",
-        "",
-        "## Per-Image Results",
-        "",
-        "| Image | Source | Status | Rejected By | Retinal Check | Quality Gate (5%) | Model Score |",
-        "|:---|:---|:---:|:---|:---:|:---:|:---:|",
+        "## (a) Real Fundus False-Reject Rate (`Not a retinal image`)",
+        f"- Fitted strictly on `eyepacs_val` (`N={val_n:,}`). Quality Gate and model operating threshold are unchanged.",
     ]
+
+    if fundus_rows:
+        if was_relaxed and baseline_fundus_rows:
+            lines.extend([
+                "",
+                "### Initial Bounds (`relax_level=0`, external dataset FRR > 2.0%)",
+                "",
+                *_format_fundus_frr_table(baseline_fundus_rows),
+                "",
+                f"### Relaxed Bounds (`relax_level={retinal_check.relax_level if retinal_check else '?'}`, refitted strictly on `eyepacs_val` only)",
+                "",
+                *_format_fundus_frr_table(fundus_rows),
+                "",
+                "**Trade-off:** Relaxing the `eyepacs_val`-derived bounds (wider percentile tail `0.1%–99.9%` / `min–max` and lower corner-blackness requirement) reduces out-of-domain false rejections on external cameras whose fundus discs fill more of the frame or have slightly shifted colour ratios, at the cost of a slightly wider acceptance region where warm, circular, non-retinal objects are more likely to pass `RetinalImageCheck` (though noisy/low-contrast/blurry frames are still caught by the 5% `QualityGate`).",
+            ])
+        else:
+            lines.extend([
+                "",
+                *_format_fundus_frr_table(fundus_rows),
+            ])
+    else:
+        lines.append(
+            f"- **`eyepacs_val` RetinalImageCheck false-reject rate:** `{val_false_reject_rate * 100.0:.2f}%` (`N={val_n:,}`)"
+        )
+
+    lines.extend([
+        "",
+        "## (b) Non-Retinal Test Set Rejection Rate",
+        f"- **Non-retinal test images (`n`):** `{n_tot}`",
+        f"- **RetinalImageCheck rejection rate (`Not a retinal image`):** `{n_ret_rej}/{n_tot}` (`{100.0 * n_ret_rej / max(1, n_tot):.1f}%`)",
+        f"- **Quality Gate (5% tier) rejection rate:** `{n_gate_rej}/{n_tot}` (`{100.0 * n_gate_rej / max(1, n_tot):.1f}%`)",
+        f"- **Combined rejection rate:** `{n_any_rej}/{n_tot}` (`{100.0 * n_any_rej / max(1, n_tot):.1f}%`)",
+        "",
+        "| Image | Source | Status | Rejected By | Retinal Check | Retinal Rules | Quality Gate (5%) | Model Score |",
+        "|:---|:---|:---:|:---|:---:|:---|:---:|:---:|",
+    ])
 
     for r in records:
         status = "ACCEPTED" if r["accepted"] else "REJECTED"
         ret_str = "Not a retinal image" if r["retinal_check_rejected"] else "PASS"
+        rules_str = ", ".join(r.get("retinal_check_reasons") or []) or "—"
         gate_str = "REJECT" if r["quality_gate_5pct_rejected"] else "PASS"
         score_str = f"`{r['model_score']:.4f}`" if r["model_score"] is not None else "—"
         lines.append(
-            f"| `{r['image']}` | {r['source']} | **{status}** | {r['rejected_by']} | {ret_str} | {gate_str} | {score_str} |"
+            f"| `{r['image']}` | {r['source']} | **{status}** | {r['rejected_by']} | {ret_str} | `{rules_str}` | {gate_str} | {score_str} |"
         )
+
+    if retinal_check is not None and retinal_check.is_fitted:
+        lines.extend([
+            "",
+            "## (c) Bound Selection & Provenance (`eyepacs_val` Only)",
+            "",
+            "| Bound | Value | How Chosen & Why |",
+            "|:---|---:|:---|",
+        ])
+        for b_key, b_val in retinal_check.bounds.items():
+            prov = retinal_check.bound_provenance.get(b_key, "fitted on eyepacs_val")
+            lines.append(f"| `{b_key}` | `{b_val:.4f}` | {prov} |")
+
     return "\n".join(lines) + "\n"
 
 
@@ -257,6 +418,11 @@ def main(argv: Optional[list[str]] = None) -> None:
     report_dir.mkdir(parents=True, exist_ok=True)
 
     df_val_q = build_val_metrics_dataframe(report_dir, cfg)
+    dataset_dfs: dict[str, pd.DataFrame] = {"eyepacs_val": df_val_q}
+    for ds_name, split_csv in FUNDUS_DATASETS[1:]:
+        df_ds = load_dataset_metrics_dataframe(ds_name, split_csv, report_dir, cfg)
+        if df_ds is not None and len(df_ds) > 0:
+            dataset_dfs[ds_name] = df_ds
 
     gate_file = report_dir / "quality" / "quality_gate.json"
     if gate_file.exists():
@@ -265,9 +431,18 @@ def main(argv: Optional[list[str]] = None) -> None:
     else:
         gate = QualityGate(rejection_rates=(0.05, 0.10, 0.15)).fit(df_val_q)
 
-    retinal_check = RetinalImageCheck().fit(df_val_q)
-    val_rejected = retinal_check.predict(df_val_q)
-    val_frr = float(np.mean(val_rejected)) if len(val_rejected) > 0 else 0.0
+    retinal_check, fundus_rows, _base_check, baseline_rows, was_relaxed = fit_retinal_check_with_external_guard(
+        df_val_q, dataset_dfs, max_external_frr=0.02
+    )
+    val_frr = next((r["frr"] for r in fundus_rows if r["dataset"] == "eyepacs_val"), 0.0)
+
+    # Save fitted/relaxed retinal_check.json atomically (never altering quality_gate.json)
+    rc_path = report_dir / "quality" / "retinal_check.json"
+    rc_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_rc = rc_path.parent / f".tmp_{os.getpid()}_{rc_path.name}"
+    with open(tmp_rc, "w", encoding="utf-8") as f:
+        json.dump(retinal_check.to_dict(), f, indent=2)
+    os.replace(tmp_rc, rc_path)
 
     # Optional model & calibration loading for scoring any accepted images
     model = None
@@ -309,6 +484,10 @@ def main(argv: Optional[list[str]] = None) -> None:
         val_false_reject_rate=val_frr,
         val_n=len(df_val_q),
         records=records,
+        retinal_check=retinal_check,
+        fundus_rows=fundus_rows,
+        baseline_fundus_rows=baseline_rows,
+        was_relaxed=was_relaxed,
     )
     out_md = report_dir / "non_retinal_check.md"
     tmp_md = report_dir / f".tmp_{os.getpid()}_{out_md.name}"

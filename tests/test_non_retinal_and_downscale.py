@@ -26,7 +26,9 @@ from scripts.benchmark_onnx_cpu import (
 )
 from scripts.export_onnx import build_model_card
 from scripts.test_non_retinal import (
+    evaluate_fundus_datasets_retinal_check,
     evaluate_non_retinal_items,
+    fit_retinal_check_with_external_guard,
     generate_non_retinal_markdown,
     generate_synthetic_non_retinal_images,
 )
@@ -97,12 +99,33 @@ def test_retinal_image_check_and_non_retinal_pipeline() -> None:
     assert all(r["retinal_check_rejected"] for r in records)
     assert all(not r["accepted"] for r in records)
 
+    # Evaluate fundus datasets & external >2% relaxation strictly on eyepacs_val
+    df_ext_strict = df_val.copy()
+    df_ext_strict["corner_black_fraction"] = 0.55  # triggers corners rule under relax_level=0
+    dataset_dfs = {"eyepacs_val": df_val, "aptos_deduped": df_ext_strict}
+    final_rc, final_rows, _base_rc, base_rows, was_relaxed = fit_retinal_check_with_external_guard(
+        df_val, dataset_dfs, max_external_frr=0.02
+    )
+    assert was_relaxed is True
+    assert final_rc.relax_level >= 1
+    assert final_rows[1]["frr"] == 0.0
+    assert base_rows[1]["rule_counts"]["corners"] == len(df_ext_strict)
+
     md = generate_non_retinal_markdown(
         run_name="test_run",
         val_false_reject_rate=0.0,
         val_n=len(df_val),
         records=records,
+        retinal_check=final_rc,
+        fundus_rows=final_rows,
+        baseline_fundus_rows=base_rows,
+        was_relaxed=was_relaxed,
     )
+    assert "(a) Real Fundus False-Reject Rate" in md
+    assert "Wilson 95% CI" in md
+    assert "(b) Non-Retinal Test Set Rejection Rate" in md
+    assert "(c) Bound Selection & Provenance" in md
+    assert "Trade-off:" in md
     assert "Not a retinal image" in md
     assert "synthetic_random_noise" in md
     assert "synthetic_text_image" in md

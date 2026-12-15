@@ -426,30 +426,72 @@ class RetinalImageCheck:
 
     def __init__(self) -> None:
         self.bounds: dict[str, float] = {}
+        self.bound_provenance: dict[str, str] = {}
+        self.relax_level: int = 0
         self.is_fitted: bool = False
 
-    def fit(self, val_df: pd.DataFrame) -> RetinalImageCheck:
-        """Fit retinal domain bounds strictly on eyepacs_val metrics."""
+    def fit(self, val_df: pd.DataFrame, relax_level: int = 0) -> RetinalImageCheck:
+        """
+        Fit retinal domain bounds strictly on eyepacs_val metrics.
+
+        Parameters
+        ----------
+        val_df : pd.DataFrame
+            Quality metrics computed strictly on eyepacs_val.
+        relax_level : int, default 0
+            0 = baseline (0.5%-99.5% percentiles with tight margins),
+            1 = relaxed (0.1%-99.9% percentiles with wider margins on eyepacs_val only),
+            2 = wide (0.0%-100.0% min/max with wider margins on eyepacs_val only).
+        """
         fill = val_df["retina_fill_fraction"].values
         rg = val_df["rg_ratio"].values
         rb = val_df["rb_ratio"].values
         bright = val_df["mean_brightness"].values
 
-        fill_lo = max(0.25, float(np.percentile(fill, 0.5)) * 0.90)
-        fill_hi = min(0.94, float(np.percentile(fill, 99.5)) * 1.05)
-        if fill_hi <= fill_lo:
-            fill_hi = 0.94
-
-        rg_lo = max(1.02, float(np.percentile(rg, 0.5)) * 0.95)
-        rg_hi = float(np.percentile(rg, 99.5)) * 1.05
-        rb_lo = max(1.05, float(np.percentile(rb, 0.5)) * 0.95)
-        rb_hi = float(np.percentile(rb, 99.5)) * 1.05
-        min_bright = max(5.0, float(np.percentile(bright, 0.5)) * 0.50)
-
-        if "corner_black_fraction" in val_df.columns:
-            min_corner = max(0.40, min(0.85, float(np.percentile(val_df["corner_black_fraction"].values, 0.5)) * 0.85))
+        if relax_level <= 0:
+            p_lo, p_hi = 0.5, 99.5
+            fill_lo_margin, fill_hi_margin = 0.90, 1.05
+            fill_floor, fill_ceil = 0.25, 0.94
+            color_lo_margin, color_hi_margin = 0.95, 1.05
+            rg_floor, rb_floor = 1.02, 1.05
+            bright_margin, bright_floor = 0.50, 5.0
+            corner_margin, corner_floor, corner_ceil = 0.85, 0.40, 0.85
+        elif relax_level == 1:
+            p_lo, p_hi = 0.1, 99.9
+            fill_lo_margin, fill_hi_margin = 0.85, 1.10
+            fill_floor, fill_ceil = 0.20, 0.96
+            color_lo_margin, color_hi_margin = 0.90, 1.10
+            rg_floor, rb_floor = 1.00, 1.02
+            bright_margin, bright_floor = 0.40, 3.0
+            corner_margin, corner_floor, corner_ceil = 0.65, 0.25, 0.60
         else:
-            min_corner = 0.50
+            p_lo, p_hi = 0.0, 100.0
+            fill_lo_margin, fill_hi_margin = 0.80, 1.15
+            fill_floor, fill_ceil = 0.15, 0.98
+            color_lo_margin, color_hi_margin = 0.85, 1.15
+            rg_floor, rb_floor = 0.98, 1.00
+            bright_margin, bright_floor = 0.30, 2.0
+            corner_margin, corner_floor, corner_ceil = 0.50, 0.15, 0.45
+
+        fill_lo = max(fill_floor, float(np.percentile(fill, p_lo)) * fill_lo_margin)
+        fill_hi = min(fill_ceil, float(np.percentile(fill, p_hi)) * fill_hi_margin)
+        if fill_hi <= fill_lo:
+            fill_hi = fill_ceil
+
+        rg_lo = max(rg_floor, float(np.percentile(rg, p_lo)) * color_lo_margin)
+        rg_hi = float(np.percentile(rg, p_hi)) * color_hi_margin
+        rb_lo = max(rb_floor, float(np.percentile(rb, p_lo)) * color_lo_margin)
+        rb_hi = float(np.percentile(rb, p_hi)) * color_hi_margin
+        min_bright = max(bright_floor, float(np.percentile(bright, p_lo)) * bright_margin)
+
+        has_corner = "corner_black_fraction" in val_df.columns
+        if has_corner:
+            min_corner = max(
+                corner_floor,
+                min(corner_ceil, float(np.percentile(val_df["corner_black_fraction"].values, p_lo)) * corner_margin),
+            )
+        else:
+            min_corner = 0.50 if relax_level <= 0 else corner_floor
 
         self.bounds = {
             "fill_min": fill_lo,
@@ -461,6 +503,21 @@ class RetinalImageCheck:
             "min_brightness": min_bright,
             "min_corner_black": min_corner,
         }
+        self.bound_provenance = {
+            "fill_min": f"max({fill_floor:.2f}, p{p_lo}(eyepacs_val) * {fill_lo_margin:.2f}) — reject tiny/empty crops",
+            "fill_max": f"min({fill_ceil:.2f}, p{p_hi}(eyepacs_val) * {fill_hi_margin:.2f}) — reject full-frame rectangular photos without circular disc",
+            "rg_min": f"max({rg_floor:.2f}, p{p_lo}(eyepacs_val) * {color_lo_margin:.2f}) — retina has warm red > green dominance",
+            "rg_max": f"p{p_hi}(eyepacs_val) * {color_hi_margin:.2f} — reject extreme monochromatic red artifacts",
+            "rb_min": f"max({rb_floor:.2f}, p{p_lo}(eyepacs_val) * {color_lo_margin:.2f}) — retina has strong red > blue dominance",
+            "rb_max": f"p{p_hi}(eyepacs_val) * {color_hi_margin:.2f} — reject extreme blue-deficient artifacts",
+            "min_brightness": f"max({bright_floor:.1f}, p{p_lo}(eyepacs_val) * {bright_margin:.2f}) — reject flat black / severely underexposed frames",
+            "min_corner_black": (
+                f"clamp(p{p_lo}(eyepacs_val) * {corner_margin:.2f}, [{corner_floor:.2f}, {corner_ceil:.2f}]) — circular fundus discs have dark corners"
+                if has_corner
+                else f"hand-set fallback {min_corner:.2f} (corner_black_fraction absent in CSV)"
+            ),
+        }
+        self.relax_level = int(relax_level)
         self.is_fitted = True
         return self
 
@@ -506,6 +563,8 @@ class RetinalImageCheck:
     def to_dict(self) -> dict[str, Any]:
         return {
             "bounds": dict(self.bounds),
+            "bound_provenance": dict(self.bound_provenance),
+            "relax_level": int(self.relax_level),
             "is_fitted": self.is_fitted,
             "message": "Not a retinal image",
         }
@@ -514,5 +573,7 @@ class RetinalImageCheck:
     def from_dict(cls, data: dict[str, Any]) -> RetinalImageCheck:
         obj = cls()
         obj.bounds = dict(data.get("bounds", {}))
+        obj.bound_provenance = dict(data.get("bound_provenance", {}))
+        obj.relax_level = int(data.get("relax_level", 0))
         obj.is_fitted = bool(data.get("is_fitted", False))
         return obj
