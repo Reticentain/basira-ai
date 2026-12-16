@@ -21,39 +21,40 @@ const CORE_ASSETS = [
   "./icons/icon-512.png"
 ];
 
-const OPTIONAL_ASSETS = [
-  "./model/b0_referable_augrobust_s42_fp16.onnx",
-  "./model/model.onnx"
-];
+async function cacheOneAsset(cache, url) {
+  try {
+    const resp = await fetch(url, { cache: "no-cache" });
+    if (resp && resp.ok) {
+      await cache.put(url, resp);
+    }
+  } catch (_err) {
+    // Do not let a single asset failure abort Service Worker install
+  }
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
-      await cache.addAll(CORE_ASSETS);
-      const urlsToTry = new Set(OPTIONAL_ASSETS);
+      const urlsToCache = new Set(CORE_ASSETS);
       try {
-        const cardResp = await fetch("./model/model_card.json");
-        if (cardResp.ok) {
+        const cardResp = await fetch("./model/model_card.json", { cache: "no-cache" });
+        if (cardResp && cardResp.ok) {
           const card = await cardResp.clone().json();
+          await cache.put("./model/model_card.json", cardResp);
           if (card?.model?.recommended_file) {
-            urlsToTry.add(`./model/${card.model.recommended_file}`);
+            urlsToCache.add(`./model/${card.model.recommended_file}`);
           }
           if (card?.model?.app_model_path) {
-            urlsToTry.add(`./${card.model.app_model_path.replace(/^\.?\//, "")}`);
+            urlsToCache.add(`./${card.model.app_model_path.replace(/^\.?\//, "")}`);
           }
         }
       } catch (_err) {
-        // ignore card parse failure during SW install
+        // Fallback: still attempt default fp16 filename if model_card.json fetch failed
+        urlsToCache.add("./model/b0_referable_augrobust_s42_fp16.onnx");
       }
-      for (const url of urlsToTry) {
-        try {
-          const resp = await fetch(url);
-          if (resp.ok) {
-            await cache.put(url, resp);
-          }
-        } catch (_err) {
-          // optional ONNX file may not exist yet; skip gracefully
-        }
+
+      for (const url of urlsToCache) {
+        await cacheOneAsset(cache, url);
       }
       await self.skipWaiting();
     })
@@ -74,6 +75,25 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
+  const reqUrl = new URL(event.request.url);
+
+  // Network-first for model_card.json, falling back to cache offline
+  if (reqUrl.pathname.endsWith("/model/model_card.json")) {
+    event.respondWith(
+      fetch(event.request)
+        .then((networkResp) => {
+          if (networkResp && networkResp.status === 200) {
+            const copy = networkResp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          }
+          return networkResp;
+        })
+        .catch(() => caches.match(event.request, { ignoreSearch: true }))
+    );
+    return;
+  }
+
+  // Cache-first for app shell, vendored runtimes, and ONNX weights
   event.respondWith(
     caches.match(event.request, { ignoreSearch: true }).then((cached) => {
       if (cached) {

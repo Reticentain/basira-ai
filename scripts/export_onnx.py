@@ -46,7 +46,7 @@ from basira.data.loaders import read_split_csv
 from basira.eval.calibration import PlattScaler
 from basira.eval.inference import build_and_load_model, find_split_file, run_inference
 from basira.eval.metrics import compute_auc, sensitivity_at_specificity
-from basira.eval.quality import QualityGate, RetinalImageCheck
+from basira.eval.quality import FeatureOODDetector, QualityGate, RetinalImageCheck
 from basira.models.backbone import resolve_timm_backbone_name
 from basira.models.export import (
     convert_onnx_fp32_to_fp16,
@@ -363,6 +363,15 @@ def load_quality_gate_and_retinal_check(
     return gate, retinal_check, df_q
 
 
+def load_feature_ood_detector(report_dir: pathlib.Path) -> Optional[FeatureOODDetector]:
+    """Load Stage-2 FeatureOODDetector from reports/<run>/quality/feature_ood.json if present."""
+    ood_file = report_dir / "quality" / "feature_ood.json"
+    if ood_file.exists():
+        with open(ood_file, "r", encoding="utf-8") as f:
+            return FeatureOODDetector.from_dict(json.load(f))
+    return None
+
+
 def build_model_card(
     run_name: str,
     backbone: str,
@@ -379,6 +388,7 @@ def build_model_card(
     recommended: Optional[dict[str, Any]] = None,
     max_auc_drop: float = 0.02,
     df_q: Optional[pd.DataFrame] = None,
+    feature_ood: Optional[FeatureOODDetector] = None,
 ) -> dict[str, Any]:
     """Build app-ready model_card.json payload."""
     if recommended is None:
@@ -495,6 +505,10 @@ def build_model_card(
             "bounds": {},
             "message": "Not a retinal image",
         }
+    if feature_ood is not None and feature_ood.is_fitted:
+        retinal_section["feature_ood"] = feature_ood.to_dict()
+    else:
+        retinal_section["feature_ood"] = {"is_fitted": False, "message": "Not a retinal image"}
 
     clahe_on = bool(cfg.image.apply_clahe)
     clahe_clip = float(cfg.image.clahe_clip_limit)
@@ -700,6 +714,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     scaler.is_fitted = True
 
     gate, retinal_check, df_q = load_quality_gate_and_retinal_check(report_dir, run_name=run_name)
+    feature_ood = load_feature_ood_detector(report_dir)
 
     if args.refresh_card:
         export_res_file = report_dir / "export_results.json"
@@ -739,6 +754,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             recommended=recommended,
             max_auc_drop=target_max_drop,
             df_q=df_q,
+            feature_ood=feature_ood,
         )
         save_text_atomic(json.dumps(model_card, indent=2), report_dir / "model_card.json")
         print(f"✓ Refreshed model card : {report_dir / 'model_card.json'}")
@@ -1054,6 +1070,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         recommended=recommended,
         max_auc_drop=target_max_drop,
         df_q=df_q,
+        feature_ood=feature_ood,
     )
     save_text_atomic(json.dumps(model_card, indent=2), report_dir / "model_card.json")
 

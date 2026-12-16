@@ -96,6 +96,22 @@ def validate_model_card_for_app(
             f"model_card.json missing quality_gate.stats keys: {missing_stats}"
         )
 
+    rc = card.get("retinal_check") or {}
+    if not rc.get("is_fitted") or not rc.get("bounds"):
+        raise RuntimeError(
+            "model_card.json missing fitted retinal_check bounds. "
+            "Run scripts/test_non_retinal.py and scripts/export_onnx.py --refresh-card first."
+        )
+    f_ood = rc.get("feature_ood") or {}
+    if not f_ood.get("is_fitted"):
+        raise RuntimeError(
+            "model_card.json missing fitted retinal_check.feature_ood (Stage-2 Mahalanobis OOD). "
+            "Run scripts/test_non_retinal.py and scripts/export_onnx.py --refresh-card first."
+        )
+    for k in ("mean", "pca_components", "eigenvalues", "threshold"):
+        if f_ood.get(k) is None or (isinstance(f_ood.get(k), list) and len(f_ood[k]) == 0):
+            raise RuntimeError(f"model_card.json missing retinal_check.feature_ood.{k}")
+
     model_sec = card.get("model") or {}
     rec_var = model_sec.get("recommended_variant")
     rec_file = model_sec.get("recommended_file")
@@ -163,7 +179,17 @@ def sync_app_model(
     src_onnx = resolve_recommended_onnx_source(card, rec_var, rec_file, onnx_dir=onnx_dir)
 
     dst_onnx = app_model_dir / rec_file
+    src_bytes = src_onnx.stat().st_size
+    if src_bytes <= 1024 * 1024:
+        raise RuntimeError(
+            f"Refusing to sync ONNX file smaller than 1 MB ({src_onnx}: {src_bytes} bytes)."
+        )
     copy_file_atomic(src_onnx, dst_onnx)
+    dst_bytes = dst_onnx.stat().st_size
+    if dst_bytes != src_bytes or dst_bytes <= 1024 * 1024:
+        raise RuntimeError(
+            f"Copied ONNX verification failed ({dst_onnx}: dst={dst_bytes} bytes, src={src_bytes} bytes)."
+        )
 
     card["model"]["recommended_variant"] = rec_var
     card["model"]["recommended_file"] = rec_file

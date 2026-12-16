@@ -195,6 +195,12 @@ See [`data/README.md`](data/README.md) for exact download commands and access-re
 - The offline screening app in `app/` measures end-to-end latency (`preprocessing`, `quality gate`, `inference`, and `total` ms) using `performance.now()` and displays it in a collapsible timing details line (and logs to the browser console).
 - **Target:** about **3 seconds** per image on a target mid-range smartphone.
 - **Note:** Desktop / laptop numbers from `tests/latency_benchmark.mjs` or `scripts/benchmark_onnx_cpu.py` are **not phone numbers** — always report real-device phone timings separately.
+- **Browser E2E test (Playwright Chromium under `/basira-ai/` subpath + offline reload):**
+  ```bash
+  npm install --no-save playwright
+  npx playwright install chromium
+  node tests/e2e/test_pwa_browser.mjs
+  ```
 
 ---
 
