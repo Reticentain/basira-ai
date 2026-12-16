@@ -163,7 +163,17 @@ def sync_app_model(
     src_onnx = resolve_recommended_onnx_source(card, rec_var, rec_file, onnx_dir=onnx_dir)
 
     dst_onnx = app_model_dir / rec_file
+    src_bytes = src_onnx.stat().st_size
+    if src_bytes <= 1024 * 1024:
+        raise RuntimeError(
+            f"Refusing to sync ONNX file smaller than 1 MB ({src_onnx}: {src_bytes} bytes)."
+        )
     copy_file_atomic(src_onnx, dst_onnx)
+    dst_bytes = dst_onnx.stat().st_size
+    if dst_bytes != src_bytes or dst_bytes <= 1024 * 1024:
+        raise RuntimeError(
+            f"Copied ONNX verification failed ({dst_onnx}: dst={dst_bytes} bytes, src={src_bytes} bytes)."
+        )
 
     card["model"]["recommended_variant"] = rec_var
     card["model"]["recommended_file"] = rec_file

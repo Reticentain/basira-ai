@@ -19,6 +19,8 @@
     lang: "en",
     cv: null,
     session: null,
+    sessionError: null,
+    modelMissing: false,
     modelCard: null,
     lastPreprocessedRgb: null,
     lastFeatures: null,
@@ -61,7 +63,9 @@
 
     if (state.session) {
       el("runtimeStatus").textContent = s.statusReady;
-    } else if (state.cv) {
+    } else if (state.sessionError) {
+      el("runtimeStatus").textContent = `${s.statusSessionError}: ${state.sessionError}`;
+    } else if (state.modelMissing) {
       el("runtimeStatus").textContent = s.statusNoModel;
     } else {
       el("runtimeStatus").textContent = s.statusLoading;
@@ -402,11 +406,20 @@
     el("onnxInput").addEventListener("change", async (ev) => {
       const f = ev.target.files && ev.target.files[0];
       if (!f) return;
-      const buf = await f.arrayBuffer();
-      state.session = await window.ort.InferenceSession.create(new Uint8Array(buf), {
-        executionProviders: ["wasm"],
-      });
-      el("captureLabel").classList.remove("disabled");
+      try {
+        const buf = await f.arrayBuffer();
+        state.session = await window.ort.InferenceSession.create(new Uint8Array(buf), {
+          executionProviders: ["wasm"],
+        });
+        state.sessionError = null;
+        state.modelMissing = false;
+        el("captureLabel").classList.remove("disabled");
+      } catch (err) {
+        console.error("[Basira] Failed to load custom ONNX model:", err);
+        state.session = null;
+        state.sessionError = err && err.message ? err.message : String(err);
+        el("captureLabel").classList.add("disabled");
+      }
       applyLanguage(state.lang);
     });
 
@@ -420,8 +433,8 @@
     const cardResp = await fetch("./model/model_card.json");
     state.modelCard = await cardResp.json();
 
-    // 3. Configure vendored ONNXRuntime Web WASM (no CDN, single-threaded for GitHub Pages)
-    window.ort.env.wasm.wasmPaths = "./vendor/ort/";
+    // 3. Configure vendored ONNXRuntime Web WASM (absolute URL from document.baseURI for subpath hosting)
+    window.ort.env.wasm.wasmPaths = new URL("./vendor/ort/", document.baseURI).href;
     window.ort.env.wasm.numThreads = 1;
 
     try {
@@ -435,15 +448,30 @@
         modelResp = await fetch("./model/model.onnx");
       }
       if (modelResp.ok) {
-        const modelBuf = await modelResp.arrayBuffer();
-        state.session = await window.ort.InferenceSession.create(new Uint8Array(modelBuf), {
-          executionProviders: ["wasm"],
-        });
-        el("captureLabel").classList.remove("disabled");
+        try {
+          const modelBuf = await modelResp.arrayBuffer();
+          state.session = await window.ort.InferenceSession.create(new Uint8Array(modelBuf), {
+            executionProviders: ["wasm"],
+          });
+          state.sessionError = null;
+          state.modelMissing = false;
+          el("captureLabel").classList.remove("disabled");
+        } catch (sessErr) {
+          console.error("[Basira] Failed to create ONNX session:", sessErr);
+          state.session = null;
+          state.sessionError = sessErr && sessErr.message ? sessErr.message : String(sessErr);
+          state.modelMissing = false;
+          el("customModelRow").classList.remove("hidden");
+        }
       } else {
+        state.modelMissing = true;
+        state.sessionError = null;
         el("customModelRow").classList.remove("hidden");
       }
-    } catch (_err) {
+    } catch (fetchErr) {
+      console.error("[Basira] Failed to fetch ONNX model:", fetchErr);
+      state.modelMissing = true;
+      state.sessionError = fetchErr && fetchErr.message ? fetchErr.message : String(fetchErr);
       el("customModelRow").classList.remove("hidden");
     }
 

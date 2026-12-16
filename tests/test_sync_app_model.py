@@ -80,15 +80,43 @@ def test_sync_app_model_copies_card_and_onnx_and_matches_source(tmp_path: pathli
     onnx_dir.mkdir(parents=True)
 
     rec_file = "b0_referable_augrobust_s42_fp16.onnx"
-    (onnx_dir / rec_file).write_bytes(b"fake-fp16-onnx-bytes")
+    fake_bytes = b"ONNX" + b"\x00" * (1024 * 1024 + 32)
+    (onnx_dir / rec_file).write_bytes(fake_bytes)
     src_card = _valid_card("fp16", rec_file)
     (report_dir / "model_card.json").write_text(json.dumps(src_card, indent=2), encoding="utf-8")
 
     res = sync_app_model(report_dir=report_dir, onnx_dir=onnx_dir, app_model_dir=app_model_dir)
-    assert (app_model_dir / rec_file).read_bytes() == b"fake-fp16-onnx-bytes"
+    assert (app_model_dir / rec_file).read_bytes() == fake_bytes
     synced_card = json.loads((app_model_dir / "model_card.json").read_text(encoding="utf-8"))
     assert synced_card == src_card
     assert res["recommended_variant"] == "fp16"
+
+
+def test_sync_app_model_rejects_tiny_onnx(tmp_path: pathlib.Path) -> None:
+    report_dir = tmp_path / "reports" / "b0_referable_augrobust_s42"
+    onnx_dir = tmp_path / "checkpoints" / "b0_referable_augrobust_s42" / "onnx"
+    app_model_dir = tmp_path / "app" / "model"
+    report_dir.mkdir(parents=True)
+    onnx_dir.mkdir(parents=True)
+
+    rec_file = "b0_referable_augrobust_s42_fp16.onnx"
+    (onnx_dir / rec_file).write_bytes(b"ok")  # 2-byte stub
+    (report_dir / "model_card.json").write_text(json.dumps(_valid_card("fp16", rec_file)), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="smaller than 1 MB"):
+        sync_app_model(report_dir=report_dir, onnx_dir=onnx_dir, app_model_dir=app_model_dir)
+
+
+def test_app_model_onnx_files_valid_and_gt_1mb() -> None:
+    onnx_files = sorted((_REPO_ROOT / "app" / "model").glob("*.onnx"))
+    assert len(onnx_files) >= 1, "Expected at least one .onnx file in app/model/"
+    for p in onnx_files:
+        assert p.stat().st_size > 1024 * 1024, f"{p.name} is <= 1 MB ({p.stat().st_size} bytes)"
+
+    onnx = pytest.importorskip("onnx", reason="onnx package not installed; skipping ONNX protobuf parse check")
+    for p in onnx_files:
+        model = onnx.load(str(p))
+        assert len(model.graph.node) > 0, f"{p.name} has empty ONNX graph"
 
 
 def test_repo_app_model_card_has_real_calibration_and_matches_source_if_present() -> None:
