@@ -577,3 +577,142 @@ class RetinalImageCheck:
         obj.relax_level = int(data.get("relax_level", 0))
         obj.is_fitted = bool(data.get("is_fitted", False))
         return obj
+
+
+def global_avg_pool_features(features: np.ndarray) -> np.ndarray:
+    """
+    Global-average-pool spatial feature maps `(N, C, H, W)` or `(C, H, W)`
+    into `(N, C)` or `(C,)` vectors.
+    """
+    arr = np.asarray(features, dtype=np.float64)
+    if arr.ndim == 4:
+        return np.mean(arr, axis=(2, 3))
+    if arr.ndim == 3:
+        return np.mean(arr, axis=(1, 2))
+    if arr.ndim in (1, 2):
+        return arr
+    raise ValueError(f"Expected 1D-4D feature array, got shape {arr.shape}")
+
+
+class FeatureOODDetector:
+    """
+    Stage-2 feature-based out-of-distribution (OOD) check for retinal images.
+    Fits mean, PCA subspace (~64 components), and regularised diagonal covariance
+    on pooled `last_features` from `eyepacs_val` ONLY, rejecting images whose
+    Mahalanobis distance exceeds the 99.5th percentile of `eyepacs_val`.
+    """
+
+    def __init__(
+        self,
+        n_components: int = 64,
+        reg_eps: float = 1e-4,
+        percentile: float = 99.5,
+    ) -> None:
+        self.n_components = int(n_components)
+        self.reg_eps = float(reg_eps)
+        self.percentile = float(percentile)
+        self.target_in_domain_frr = float((100.0 - self.percentile) / 100.0)
+        self.feature_dim: int = 0
+        self.mean: Optional[np.ndarray] = None
+        self.pca_components: Optional[np.ndarray] = None  # (k, C)
+        self.eigenvalues: Optional[np.ndarray] = None  # (k,)
+        self.threshold: float = 0.0
+        self.is_fitted: bool = False
+
+    def fit(self, pooled_features: np.ndarray) -> FeatureOODDetector:
+        """Fit mean, PCA components, eigenvalues, and 99.5th percentile threshold on eyepacs_val only."""
+        x = np.asarray(pooled_features, dtype=np.float64)
+        if x.ndim == 4 or x.ndim == 3:
+            x = global_avg_pool_features(x)
+        if x.ndim != 2 or x.shape[0] < 2:
+            raise ValueError(f"Expected 2D (N>=2, C) pooled features, got shape {x.shape}")
+
+        n_samples, n_features = x.shape
+        self.feature_dim = int(n_features)
+        self.mean = np.mean(x, axis=0)
+        centered = x - self.mean
+
+        # SVD on centered features: centered = U @ diag(S) @ Vt
+        _, s_vals, vt = np.linalg.svd(centered, full_matrices=False)
+        k = min(self.n_components, n_samples - 1, n_features, vt.shape[0])
+        if k < 1:
+            k = 1
+        self.n_components = int(k)
+        self.pca_components = vt[:k].astype(np.float64)
+        self.eigenvalues = ((s_vals[:k] ** 2) / max(1, n_samples - 1)).astype(np.float64)
+        self.is_fitted = True
+
+        val_dists = self.score(x)
+        self.threshold = float(np.percentile(val_dists, self.percentile))
+        return self
+
+    def score(self, pooled_features: np.ndarray) -> np.ndarray:
+        """Compute regularised PCA-subspace Mahalanobis distance for `(N, C)` or `(C,)` features."""
+        if not self.is_fitted or self.mean is None or self.pca_components is None or self.eigenvalues is None:
+            raise RuntimeError("FeatureOODDetector must be fitted on eyepacs_val before scoring.")
+
+        x = np.asarray(pooled_features, dtype=np.float64)
+        single = x.ndim == 1
+        if x.ndim == 3 or x.ndim == 4:
+            x = global_avg_pool_features(x)
+        if x.ndim == 1:
+            x = x[np.newaxis, :]
+
+        centered = x - self.mean[np.newaxis, :]
+        proj = centered @ self.pca_components.T  # (N, k)
+        inv_var = 1.0 / (self.eigenvalues + self.reg_eps)
+        d2 = np.sum((proj ** 2) * inv_var[np.newaxis, :], axis=1)
+        dists = np.sqrt(np.maximum(d2, 0.0))
+        return dists[0] if single else dists
+
+    def check_single(self, features: np.ndarray) -> dict[str, Any]:
+        """Evaluate Stage-2 OOD check on a single `(C, H, W)` or `(C,)` feature array."""
+        dist = float(self.score(features))
+        rejected = bool(dist > self.threshold)
+        return {
+            "is_retinal": not rejected,
+            "rejected": rejected,
+            "distance": dist,
+            "threshold": float(self.threshold),
+            "message": "Not a retinal image" if rejected else "Retinal image OK",
+            "reasons": ["feature_ood"] if rejected else [],
+        }
+
+    def predict(self, pooled_features: np.ndarray) -> np.ndarray:
+        """Return boolean array (True = rejected as OOD / Not a retinal image)."""
+        dists = self.score(pooled_features)
+        return np.asarray(dists > self.threshold, dtype=bool)
+
+    def to_dict(self) -> dict[str, Any]:
+        if not self.is_fitted or self.mean is None or self.pca_components is None or self.eigenvalues is None:
+            return {"is_fitted": False, "message": "Not a retinal image"}
+        return {
+            "is_fitted": True,
+            "fitted_on": "eyepacs_val",
+            "n_components": int(self.n_components),
+            "feature_dim": int(self.feature_dim),
+            "reg_eps": float(self.reg_eps),
+            "percentile": float(self.percentile),
+            "target_in_domain_frr": float(self.target_in_domain_frr),
+            "threshold": round(float(self.threshold), 6),
+            "mean": np.round(self.mean, 5).tolist(),
+            "pca_components": np.round(self.pca_components, 4).tolist(),
+            "eigenvalues": np.round(self.eigenvalues, 5).tolist(),
+            "message": "Not a retinal image",
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FeatureOODDetector:
+        obj = cls(
+            n_components=int(data.get("n_components", 64)),
+            reg_eps=float(data.get("reg_eps", 1e-4)),
+            percentile=float(data.get("percentile", 99.5)),
+        )
+        obj.feature_dim = int(data.get("feature_dim", 0))
+        obj.threshold = float(data.get("threshold", 0.0))
+        obj.is_fitted = bool(data.get("is_fitted", False))
+        if obj.is_fitted and "mean" in data and "pca_components" in data and "eigenvalues" in data:
+            obj.mean = np.asarray(data["mean"], dtype=np.float64)
+            obj.pca_components = np.asarray(data["pca_components"], dtype=np.float64)
+            obj.eigenvalues = np.asarray(data["eigenvalues"], dtype=np.float64)
+        return obj

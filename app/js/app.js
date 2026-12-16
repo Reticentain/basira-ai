@@ -162,6 +162,7 @@
         rg_ratio: s.reasonColorRg,
         rb_ratio: s.reasonColorRb,
         corner_black_fraction: s.reasonCornerBlack,
+        feature_ood: s.reasonFeatureOod,
       };
       const list = el("retakeReasons");
       list.innerHTML = "";
@@ -348,11 +349,38 @@
         state.lastFeatureShape = null;
       }
 
+      // Stage-2 Retinal Check: Feature-based Mahalanobis OOD check on pooled last_features
+      const oodRes = window.BasiraQualityGate.evaluateFeatureOOD(
+        state.lastFeatures,
+        state.lastFeatureShape,
+        card.retinal_check?.feature_ood
+      );
+      const tInfEnd = performance.now();
+
+      if (oodRes.rejected) {
+        state.lastFeatures = null;
+        state.lastFeatureShape = null;
+        const timing = {
+          preprocessMs,
+          qualityGateMs,
+          inferenceMs: tInfEnd - tInfStart,
+          totalMs: performance.now() - tStart,
+        };
+        console.log("[Basira Latency]", timing);
+        renderResult({
+          quality: qGate,
+          retinalCheck: oodRes,
+          nonRetinal: true,
+          rejected: true,
+          timing,
+        });
+        return;
+      }
+
       const cal = card.calibration || { slope: 1.0, intercept: 0.0, operating_threshold: 0.2785 };
       const riskProb = sigmoid(cal.slope * rawLogit + cal.intercept);
       const threshold = Number(cal.operating_threshold);
       const refer = riskProb >= threshold;
-      const tInfEnd = performance.now();
 
       const timing = {
         preprocessMs,

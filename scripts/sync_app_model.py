@@ -96,6 +96,22 @@ def validate_model_card_for_app(
             f"model_card.json missing quality_gate.stats keys: {missing_stats}"
         )
 
+    rc = card.get("retinal_check") or {}
+    if not rc.get("is_fitted") or not rc.get("bounds"):
+        raise RuntimeError(
+            "model_card.json missing fitted retinal_check bounds. "
+            "Run scripts/test_non_retinal.py and scripts/export_onnx.py --refresh-card first."
+        )
+    f_ood = rc.get("feature_ood") or {}
+    if not f_ood.get("is_fitted"):
+        raise RuntimeError(
+            "model_card.json missing fitted retinal_check.feature_ood (Stage-2 Mahalanobis OOD). "
+            "Run scripts/test_non_retinal.py and scripts/export_onnx.py --refresh-card first."
+        )
+    for k in ("mean", "pca_components", "eigenvalues", "threshold"):
+        if f_ood.get(k) is None or (isinstance(f_ood.get(k), list) and len(f_ood[k]) == 0):
+            raise RuntimeError(f"model_card.json missing retinal_check.feature_ood.{k}")
+
     model_sec = card.get("model") or {}
     rec_var = model_sec.get("recommended_variant")
     rec_file = model_sec.get("recommended_file")

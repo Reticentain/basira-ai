@@ -335,10 +335,86 @@
     };
   }
 
+  /**
+   * Stage-2 Feature-based OOD check on global-average-pooled `last_features`.
+   * Computes Mahalanobis distance in the PCA subspace fitted on eyepacs_val.
+   */
+  function evaluateFeatureOOD(lastFeatures, featureShape, featureOodCfg) {
+    if (
+      !featureOodCfg ||
+      !featureOodCfg.is_fitted ||
+      !lastFeatures ||
+      !featureOodCfg.mean ||
+      !featureOodCfg.pca_components ||
+      !featureOodCfg.eigenvalues
+    ) {
+      return {
+        available: false,
+        rejected: false,
+        distance: null,
+        threshold: null,
+        message: "Not a retinal image",
+        reasons: [],
+      };
+    }
+
+    let channels = 0;
+    let spatial = 1;
+    if (Array.isArray(featureShape) && featureShape.length === 4) {
+      channels = Number(featureShape[1]);
+      spatial = Number(featureShape[2]) * Number(featureShape[3]);
+    } else if (Array.isArray(featureShape) && featureShape.length === 3) {
+      channels = Number(featureShape[0]);
+      spatial = Number(featureShape[1]) * Number(featureShape[2]);
+    } else {
+      channels = lastFeatures.length;
+      spatial = 1;
+    }
+
+    const pooled = new Float64Array(channels);
+    const invSpatial = spatial > 0 ? 1.0 / spatial : 1.0;
+    for (let c = 0; c < channels; c++) {
+      let s = 0.0;
+      const offset = c * spatial;
+      for (let hw = 0; hw < spatial; hw++) {
+        s += Number(lastFeatures[offset + hw]);
+      }
+      pooled[c] = s * invSpatial;
+    }
+
+    const mean = featureOodCfg.mean;
+    const comps = featureOodCfg.pca_components;
+    const eig = featureOodCfg.eigenvalues;
+    const regEps = Number(featureOodCfg.reg_eps ?? 1e-4);
+    const threshold = Number(featureOodCfg.threshold);
+
+    let d2 = 0.0;
+    for (let k = 0; k < comps.length; k++) {
+      const compK = comps[k];
+      let proj = 0.0;
+      for (let c = 0; c < channels; c++) {
+        proj += (pooled[c] - Number(mean[c])) * Number(compK[c]);
+      }
+      d2 += (proj * proj) / (Number(eig[k]) + regEps);
+    }
+    const distance = Math.sqrt(Math.max(0.0, d2));
+    const rejected = distance > threshold;
+
+    return {
+      available: true,
+      rejected,
+      distance,
+      threshold,
+      message: featureOodCfg.message || "Not a retinal image",
+      reasons: rejected ? ["feature_ood"] : [],
+    };
+  }
+
   return {
     binaryFillHoles,
     computeImageQualityMetrics,
     evaluateQualityGate,
     evaluateRetinalCheck,
+    evaluateFeatureOOD,
   };
 });

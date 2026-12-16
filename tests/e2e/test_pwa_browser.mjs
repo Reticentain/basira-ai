@@ -96,6 +96,32 @@ function createSyntheticFundusPng(width = 320, height = 240) {
   ]);
 }
 
+function createNonEyePng(width = 320, height = 240) {
+  const raw = Buffer.alloc(height * (1 + width * 3));
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (1 + width * 3);
+    raw[rowStart] = 0;
+    for (let x = 0; x < width; x++) {
+      const px = rowStart + 1 + x * 3;
+      raw[px] = 40;
+      raw[px + 1] = Math.round(120 + (100 * y) / height);
+      raw[px + 2] = 220;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const idat = zlib.deflateSync(raw);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makeChunk("IHDR", ihdr),
+    makeChunk("IDAT", idat),
+    makeChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
 function startSubpathServer(subpath = "/basira-ai") {
   const server = http.createServer((req, res) => {
     const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
@@ -136,7 +162,9 @@ async function main() {
 
   const { server, baseUrl } = await startSubpathServer("/basira-ai");
   const tmpPng = path.join(os.tmpdir(), `basira_e2e_fundus_${process.pid}.png`);
+  const tmpNonEyePng = path.join(os.tmpdir(), `basira_e2e_noneye_${process.pid}.png`);
   fs.writeFileSync(tmpPng, createSyntheticFundusPng(320, 240));
+  fs.writeFileSync(tmpNonEyePng, createNonEyePng(320, 240));
 
   const browser = await playwright.chromium.launch({ headless: true });
   try {
@@ -186,6 +214,20 @@ async function main() {
     assert.equal(badResponses.length, 0, `HTTP >=400 responses online: ${badResponses.join("; ")}`);
     console.log("[PASS] Online /basira-ai/ PWA session ready, inference & disclaimer verified.");
 
+    // 1b. Upload a non-eye image and verify "Not a retinal image" with no referral result
+    await page.setInputFiles("#fileInput", tmpNonEyePng);
+    await page.waitForFunction(
+      () => !document.getElementById("retakeBox").classList.contains("hidden"),
+      { timeout: 60000 }
+    );
+    const retakeTitle = await page.textContent("#retakeTitle");
+    const screeningHidden = await page.evaluate(() =>
+      document.getElementById("screeningBox").classList.contains("hidden")
+    );
+    assert.equal(retakeTitle, "Not a retinal image");
+    assert.equal(screeningHidden, true, "Referral screeningBox must stay hidden for non-eye image");
+    console.log("[PASS] Non-eye image rejected with 'Not a retinal image' and no referral result.");
+
     // 2. Offline reload with network blocked
     await context.setOffline(true);
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -210,6 +252,7 @@ async function main() {
     await browser.close();
     server.close();
     if (fs.existsSync(tmpPng)) fs.unlinkSync(tmpPng);
+    if (fs.existsSync(tmpNonEyePng)) fs.unlinkSync(tmpNonEyePng);
   }
 }
 

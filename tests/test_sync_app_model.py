@@ -52,6 +52,18 @@ def _valid_card(rec_variant: str = "fp16", rec_file: str = "b0_referable_augrobu
                 "bright_std": 10.0,
             },
         },
+        "retinal_check": {
+            "is_fitted": True,
+            "bounds": {"fill_min": 0.25, "fill_max": 0.94, "rg_min": 1.02, "rg_max": 3.0, "rb_min": 1.05, "rb_max": 5.0, "min_brightness": 10.0, "min_corner_black": 0.4},
+            "feature_ood": {
+                "is_fitted": True,
+                "threshold": 12.5,
+                "reg_eps": 1e-4,
+                "mean": [0.0, 0.0],
+                "pca_components": [[1.0, 0.0], [0.0, 1.0]],
+                "eigenvalues": [1.0, 0.5],
+            },
+        },
     }
 
 
@@ -70,6 +82,11 @@ def test_sync_app_model_fails_on_defaults_or_missing_gate() -> None:
     bad_stats["quality_gate"]["stats"] = {}
     with pytest.raises(RuntimeError, match="quality_gate.stats"):
         validate_model_card_for_app(bad_stats)
+
+    bad_ood = _valid_card()
+    bad_ood["retinal_check"]["feature_ood"] = {"is_fitted": False}
+    with pytest.raises(RuntimeError, match="feature_ood"):
+        validate_model_card_for_app(bad_ood)
 
 
 def test_sync_app_model_copies_card_and_onnx_and_matches_source(tmp_path: pathlib.Path) -> None:
