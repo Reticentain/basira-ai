@@ -1,0 +1,215 @@
+{
+  "run_name": "b0_referable_augrobust_s42",
+  "model": {
+    "backbone": "efficientnet_b0",
+    "task": "referable",
+    "num_classes": 1,
+    "onnx_opset": 17,
+    "outputs": [
+      "logit",
+      "last_features"
+    ],
+    "last_feature_layer": "conv_head",
+    "feature_shape": [
+      8,
+      8
+    ],
+    "recommended_variant": "fp16",
+    "recommended_file": "b0_referable_augrobust_s42_fp16.onnx",
+    "app_model_path": "model/b0_referable_augrobust_s42_fp16.onnx",
+    "recommendation_reason": "All INT8 variants failed AUC drop <= 0.02; recommending fp16 (b0_referable_augrobust_s42_fp16.onnx). Quantisation-aware fine-tuning (QAT) is out of scope.",
+    "artifacts": {
+      "fp32": {
+        "path": "/content/drive/MyDrive/basira/exports/b0_referable_augrobust_s42/b0_referable_augrobust_s42_fp32.onnx",
+        "size_mb": 15.288625717163086,
+        "max_abs_logit_diff": 4.2438507080078125e-05,
+        "eyepacs_val": {
+          "auc": 0.922625790428174,
+          "sensitivity": 0.8113382899628253,
+          "specificity": 0.899856938483548,
+          "auc_drop": 4.431893321221736e-07
+        },
+        "eyepacs_test_5k": {
+          "auc": 0.9031099117259767,
+          "sensitivity": 0.748696558915537,
+          "specificity": 0.8977975748577085,
+          "auc_drop": 0.0
+        }
+      },
+      "fp16": {
+        "path": "/content/drive/MyDrive/basira/exports/b0_referable_augrobust_s42/b0_referable_augrobust_s42_fp16.onnx",
+        "size_mb": 7.687432289123535,
+        "max_abs_logit_diff": 0.02773451805114746,
+        "eyepacs_val": {
+          "auc": 0.9226579216547627,
+          "sensitivity": 0.8104089219330854,
+          "specificity": 0.899856938483548,
+          "auc_drop": -3.1688037256505375e-05
+        },
+        "eyepacs_test_5k": {
+          "auc": 0.9030964934757629,
+          "sensitivity": 0.748696558915537,
+          "specificity": 0.898787428854244,
+          "auc_drop": 1.341825021372589e-05
+        }
+      },
+      "int8_qdq": {
+        "path": "/content/drive/MyDrive/basira/exports/b0_referable_augrobust_s42/b0_referable_augrobust_s42_int8.onnx",
+        "size_mb": 4.54470157623291,
+        "max_abs_logit_diff": 9.224137544631958,
+        "eyepacs_val": {
+          "auc": 0.6875159548159612,
+          "sensitivity": 0.022304832713754646,
+          "specificity": 0.9992846924177397,
+          "auc_drop": 0.235110278801545
+        },
+        "eyepacs_test_5k": {
+          "auc": 0.6870887274054084,
+          "sensitivity": 0.018769551616266946,
+          "specificity": 0.9997525365008662,
+          "auc_drop": 0.21602118432056827
+        }
+      }
+    }
+  },
+  "recommended_model": {
+    "variant": "fp16",
+    "file": "b0_referable_augrobust_s42_fp16.onnx",
+    "path": "/content/drive/MyDrive/basira/exports/b0_referable_augrobust_s42/b0_referable_augrobust_s42_fp16.onnx",
+    "app_model_path": "model/b0_referable_augrobust_s42_fp16.onnx",
+    "is_int8": false,
+    "reason": "All INT8 variants failed AUC drop <= 0.02; recommending fp16 (b0_referable_augrobust_s42_fp16.onnx). Quantisation-aware fine-tuning (QAT) is out of scope."
+  },
+  "input": {
+    "size": 256,
+    "height": 256,
+    "width": 256,
+    "channels": 3,
+    "color_space": "RGB",
+    "layout": "NCHW",
+    "mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "std": [
+      0.229,
+      0.224,
+      0.225
+    ]
+  },
+  "calibration": {
+    "method": "platt_scaling",
+    "slope": 0.9693633098855509,
+    "intercept": -1.0714424121232053,
+    "operating_threshold": 0.23311969421952483,
+    "target_specificity": 0.9,
+    "fitted_on": "eyepacs_val"
+  },
+  "quality_gate": {
+    "tier": "reject_5%",
+    "fitted_on": "eyepacs_val",
+    "composite_score_threshold": -4.613165864501124,
+    "noise_sigma_threshold": 3.459405177518759,
+    "stats": {
+      "sharp_mean": 8.028231205887488,
+      "sharp_std": 0.5826817285123466,
+      "contrast_mean": 30.520903310916207,
+      "contrast_std": 6.347891070867223,
+      "fill_mean": 0.7470996748111732,
+      "fill_std": 0.05003817741908141,
+      "bright_median": 104.3144449943159,
+      "bright_std": 27.15244244642564
+    },
+    "checks": {
+      "composite_score": {
+        "threshold": -4.613165864501124,
+        "direction": "lower_bound",
+        "reject_if": "composite_score < threshold"
+      },
+      "sharpness": {
+        "z_reject_threshold": -1.0,
+        "val_log_mean": 8.028231205887488,
+        "val_log_std": 0.5826817285123466,
+        "direction": "lower_bound",
+        "reject_if": "log1p(sharpness) z-score < -1.0 (contributes to composite_score)",
+        "p5": 1008.6509510750178
+      },
+      "brightness": {
+        "val_median": 104.3144449943159,
+        "val_std": 27.15244244642564,
+        "z_abs_deviation_threshold": 1.0,
+        "direction": "two_sided",
+        "reject_if": "|mean_brightness - val_median| / val_std > 1.0 (contributes to composite_score)",
+        "p5": 61.20896618397206,
+        "p95": 148.82376808629175
+      },
+      "contrast": {
+        "z_reject_threshold": -1.0,
+        "val_mean": 30.520903310916207,
+        "val_std": 6.347891070867223,
+        "direction": "lower_bound",
+        "reject_if": "contrast z-score < -1.0 (contributes to composite_score)",
+        "p5": 20.681559006057622
+      },
+      "fill_fraction": {
+        "z_reject_threshold": -1.0,
+        "val_mean": 0.7470996748111732,
+        "val_std": 0.05003817741908141,
+        "direction": "lower_bound",
+        "reject_if": "retina_fill_fraction z-score < -1.0 (contributes to composite_score)",
+        "p5": 0.6760932922363281
+      },
+      "noise_sigma": {
+        "threshold": 3.459405177518759,
+        "direction": "upper_bound",
+        "reject_if": "noise_sigma > threshold"
+      },
+      "colour_cast": {
+        "direction": "two_sided",
+        "rg_min": 0.98,
+        "rg_max": 3.46976111760875,
+        "rb_min": 1.0,
+        "rb_max": 19.854754398271776,
+        "reject_if": "rg_ratio or rb_ratio outside eyepacs_val [0.5%, 99.5%] bounds"
+      }
+    },
+    "composite_weights": {
+      "log_sharpness_z": 1.0,
+      "contrast_z": 1.2,
+      "retina_fill_fraction_z": 0.8,
+      "brightness_abs_deviation_z": -1.0
+    },
+    "rule": "Reject if composite_score < composite_score_threshold or noise_sigma > noise_sigma_threshold"
+  },
+  "retinal_check": {
+    "fitted_on": "eyepacs_val",
+    "is_fitted": true,
+    "bounds": {
+      "fill_min": 0.21738281250000002,
+      "fill_max": 0.9443595886230468,
+      "rg_min": 0.98,
+      "rg_max": 3.46976111760875,
+      "rb_min": 1.0,
+      "rb_max": 19.854754398271776,
+      "min_brightness": 6.349661686571909,
+      "min_corner_black": 0.45
+    },
+    "message": "Not a retinal image"
+  },
+  "preprocessing": {
+    "cache_tag": "v2_s256_crop1_clahe1_clip2.0_grid8x8",
+    "apply_border_crop": true,
+    "border_crop_tol": 10,
+    "pad_to_square": true,
+    "apply_clahe": true,
+    "clahe_color_space": "LAB_L_ONLY",
+    "clahe_clip_limit": 2.0,
+    "clahe_tile_grid": [
+      8,
+      8
+    ],
+    "background_zeroed": true,
+    "description": "Stage 1: Detect circular fundus mask (grayscale -> blur -> threshold tol=10 -> morph open -> largest CC), crop bounding box, symmetrically pad to square with 0, resize to 256x256 (INTER_AREA when downsampling, INTER_LINEAR when upsampling), apply CLAHE (clip_limit=2.0, tile_grid=8x8) on LAB L-channel only, and zero all background pixels outside the retina mask. Stage 2: Convert RGB uint8 [0, 255] to float32 [0.0, 1.0] (NCHW) and normalize with mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]."
+  }
+}
