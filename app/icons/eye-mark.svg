@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 100" width="160" height="100" role="img" aria-label="Basira AI eye mark">
+  <rect width="160" height="100" fill="#F7F1E3" />
+  <path d="M12 50 Q80 6 148 50 Q80 94 12 50 Z" fill="#F7F1E3" stroke="#0E4D4A" stroke-width="6" stroke-linejoin="miter" />
+  <circle cx="80" cy="50" r="22" fill="#F2694B" stroke="#0A3A38" stroke-width="3" />
+  <circle cx="80" cy="50" r="9" fill="#0A3A38" />
+  <rect x="86" y="38" width="6" height="6" fill="#F7F1E3" />
+</svg>
