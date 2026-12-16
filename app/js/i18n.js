@@ -64,6 +64,7 @@
       disclaimerText:
         "Screening aid only — not a medical device and not a medical diagnosis. Always consult a qualified eye-care clinician.",
       offlineBadge: "Offline-capable PWA",
+      splashSkip: "Tap anywhere to skip",
     },
     ur: {
       dir: "rtl",
@@ -115,6 +116,7 @@
       disclaimerText:
         "یہ صرف اسکریننگ میں مدد کے لیے ہے — یہ کوئی طبی آلہ یا حتمی تشخیص نہیں ہے۔ ہمیشہ مستند ڈاکٹر سے مشورہ کریں۔",
       offlineBadge: "آف لائن دستیاب",
+      splashSkip: "جاری رکھنے کے لیے کہیں بھی ٹیپ کریں",
     },
   };
 

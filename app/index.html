@@ -3,19 +3,43 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f2d4c" />
+  <meta name="theme-color" content="#0E4D4A" />
   <title>Basira AI — DR Screening</title>
   <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/favicon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
+  <!-- Launch Splash Screen (shown once on startup, parallel to model load; tap anywhere to skip) -->
+  <div id="splashScreen" class="splash-screen" dir="ltr" role="button" tabindex="0" aria-label="Basira AI splash screen. Tap anywhere to skip.">
+    <div class="splash-stage">
+      <div id="splashWordmark" class="splash-wordmark" aria-hidden="true">
+        <span class="sp-ch" style="--i:0">B</span><span class="sp-ch" style="--i:1">a</span><span class="sp-ch" style="--i:2">s</span><span class="sp-ch" style="--i:3">i</span><span class="sp-ch" style="--i:4">r</span><span class="sp-ch" style="--i:5">a</span><span class="sp-ch sp-gap" style="--i:6">&nbsp;</span><span class="sp-ch" style="--i:7">A</span><span class="sp-ch" style="--i:8">I</span>
+      </div>
+      <div id="splashDot" class="splash-dot" aria-hidden="true"></div>
+      <svg id="splashEye" class="splash-eye" viewBox="0 0 160 100" width="160" height="100" aria-hidden="true">
+        <g class="eye-blink-group">
+          <path d="M12 50 Q80 6 148 50 Q80 94 12 50 Z" fill="#F7F1E3" stroke="#0E4D4A" stroke-width="6" stroke-linejoin="miter" />
+          <circle cx="80" cy="50" r="22" fill="#F2694B" stroke="#0A3A38" stroke-width="3" />
+          <circle cx="80" cy="50" r="9" fill="#0A3A38" />
+          <rect x="86" y="38" width="6" height="6" fill="#F7F1E3" />
+        </g>
+      </svg>
+      <div id="splashUrduName" class="splash-urdu hidden" lang="ur" dir="rtl">بصیرت</div>
+    </div>
+    <div id="splashSkipHint" class="splash-skip">Tap anywhere to skip</div>
+  </div>
+
   <main class="container">
     <header class="header">
-      <div class="brand">
-        <h1 id="appTitle">Basira AI</h1>
-        <p id="appSubtitle">On-Device Diabetic Retinopathy Screening</p>
+      <div class="brand-wrap">
+        <img class="brand-mark" src="./icons/eye-mark.svg" width="44" height="28" alt="" aria-hidden="true" />
+        <div class="brand">
+          <h1 id="appTitle">Basira AI</h1>
+          <p id="appSubtitle">On-Device Diabetic Retinopathy Screening</p>
+        </div>
       </div>
       <button id="langToggle" class="lang-btn" type="button">اردو</button>
     </header>
@@ -25,7 +49,7 @@
       <span id="offlineBadge" class="badge">Offline-capable PWA</span>
     </section>
 
-    <section class="card">
+    <section class="card action-card">
       <label id="captureLabel" class="capture-label" for="fileInput">
         Take Photo / Choose Image
       </label>
@@ -37,7 +61,7 @@
       </div>
     </section>
 
-    <section id="loadingCard" class="card hidden">
+    <section id="loadingCard" class="card loading-card hidden">
       <p id="analyzingText">Checking image quality &amp; running inference...</p>
     </section>
 
@@ -46,28 +70,38 @@
         <canvas id="previewCanvas" width="256" height="256"></canvas>
       </div>
 
-      <!-- Rejected by 5% Quality Gate: show retake prompt and NO screening result -->
-      <div id="retakeBox" class="retake-box hidden">
-        <h2 id="retakeTitle">Please retake the photo</h2>
+      <!-- Rejected by RetinalCheck or 5% Quality Gate: show bordered notice with icon and NO screening result -->
+      <div id="retakeBox" class="retake-box hidden" role="alert">
+        <div class="notice-head">
+          <svg id="retakeIcon" class="state-icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+            <path d="M12 2 L22 20 L2 20 Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="miter" />
+            <line x1="12" y1="9" x2="12" y2="14" stroke="currentColor" stroke-width="2.2" />
+            <rect x="11" y="16" width="2" height="2" fill="currentColor" />
+          </svg>
+          <h2 id="retakeTitle">Please retake the photo</h2>
+        </div>
         <p id="retakeBody">
           Image quality did not pass the 5% quality gate. No screening result can be shown.
         </p>
         <ul id="retakeReasons"></ul>
       </div>
 
-      <!-- Passed Quality Gate: show risk score, refer/no referral, and quality metrics -->
+      <!-- Passed RetinalCheck & Quality Gate: show icon + text block, risk score, and CAM toggle -->
       <div id="screeningBox" class="hidden">
-        <span id="decisionPill" class="decision-pill"></span>
+        <div id="decisionPill" class="decision-pill">
+          <svg id="decisionIcon" class="state-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"></svg>
+          <span id="decisionText"></span>
+        </div>
         <div class="risk-row">
           <span id="riskLabel">Referable DR Risk</span>
           <span id="riskValue" class="risk-value">0.0%</span>
         </div>
-        <div style="font-size: 0.85rem; color: var(--muted);">
-          <span id="thresholdLabel">Operating threshold</span>: <strong id="thresholdVal">0.2785</strong>
+        <div class="threshold-row">
+          <span id="thresholdLabel">Operating threshold</span>: <strong id="thresholdVal">0.2331</strong>
         </div>
 
         <div id="camRow" class="cam-row hidden">
-          <label>
+          <label class="cam-toggle-label">
             <input type="checkbox" id="camToggle" />
             <span id="camToggleLabel">Show feature activation map (CAM)</span>
           </label>

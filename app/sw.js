@@ -1,5 +1,5 @@
 /* Basira AI Offline PWA — Service Worker */
-const CACHE_NAME = "basira-pwa-v3";
+const CACHE_NAME = "basira-pwa-v4";
 
 const CORE_ASSETS = [
   "./",
@@ -14,11 +14,19 @@ const CORE_ASSETS = [
   "./vendor/ort/ort-wasm-simd-threaded.mjs",
   "./vendor/ort/ort-wasm-simd-threaded.wasm",
   "./vendor/opencv/opencv.js",
+  "./vendor/fonts/bitter-latin-600-normal.woff2",
+  "./vendor/fonts/bitter-latin-700-normal.woff2",
+  "./vendor/fonts/ibm-plex-sans-latin-400-normal.woff2",
+  "./vendor/fonts/ibm-plex-sans-latin-600-normal.woff2",
+  "./vendor/fonts/ibm-plex-sans-latin-700-normal.woff2",
   "./vendor/fonts/noto-nastaliq-urdu-arabic-400-normal.woff2",
   "./vendor/fonts/noto-nastaliq-urdu-arabic-700-normal.woff2",
   "./model/model_card.json",
+  "./icons/eye-mark.svg",
+  "./icons/favicon.svg",
   "./icons/icon-192.png",
-  "./icons/icon-512.png"
+  "./icons/icon-512.png",
+  "./icons/icon-512-maskable.png"
 ];
 
 async function cacheOneAsset(cache, url) {

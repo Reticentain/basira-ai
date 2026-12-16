@@ -26,7 +26,37 @@
     lastFeatures: null,
     lastFeatureShape: null,
     lastResult: null,
+    splashShown: false,
   };
+
+  function dismissSplash() {
+    const splash = el("splashScreen");
+    if (!splash) return;
+    splash.classList.add("is-done");
+    state.splashShown = true;
+  }
+
+  function initSplash() {
+    const splash = el("splashScreen");
+    if (!splash || state.splashShown) {
+      if (splash) splash.classList.add("is-done");
+      return;
+    }
+    state.splashShown = true;
+    splash.addEventListener("click", dismissSplash);
+    splash.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " " || ev.key === "Escape") {
+        dismissSplash();
+      }
+    });
+    splash.addEventListener("animationend", (ev) => {
+      if (ev.animationName === "splashFadeOut") {
+        dismissSplash();
+      }
+    });
+    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    setTimeout(dismissSplash, reduced ? 950 : 3200);
+  }
 
   function el(id) {
     return document.getElementById(id);
@@ -60,6 +90,10 @@
     el("camToggleLabel").textContent = s.camToggle;
     el("disclaimerTitle").textContent = s.disclaimerTitle;
     el("disclaimerText").textContent = s.disclaimerText;
+    if (el("splashSkipHint")) el("splashSkipHint").textContent = s.splashSkip;
+    if (el("splashUrduName")) {
+      el("splashUrduName").classList.toggle("hidden", state.lang !== "ur");
+    }
 
     if (state.session) {
       el("runtimeStatus").textContent = s.statusReady;
@@ -196,8 +230,14 @@
       el("screeningBox").classList.remove("hidden");
 
       const pill = el("decisionPill");
-      pill.textContent = res.refer ? s.resultRefer : s.resultNoRefer;
+      el("decisionText").textContent = res.refer ? s.resultRefer : s.resultNoRefer;
       pill.className = "decision-pill " + (res.refer ? "refer" : "no-refer");
+      const decIcon = el("decisionIcon");
+      if (decIcon) {
+        decIcon.innerHTML = res.refer
+          ? '<path d="M12 2 L22 20 L2 20 Z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="miter"/><line x1="12" y1="9" x2="12" y2="14" stroke="currentColor" stroke-width="2.4"/><rect x="11" y="16" width="2" height="2" fill="currentColor"/>'
+          : '<rect x="3" y="3" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2"/><polyline points="7,12 10.5,15.5 17,8.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/>';
+      }
 
       el("riskValue").textContent = (res.riskProb * 100.0).toFixed(1) + "%";
       el("thresholdVal").textContent = res.threshold.toFixed(4);
@@ -506,5 +546,8 @@
     applyLanguage(state.lang);
   }
 
-  window.addEventListener("DOMContentLoaded", initRuntime);
+  window.addEventListener("DOMContentLoaded", () => {
+    initSplash();
+    initRuntime();
+  });
 })();

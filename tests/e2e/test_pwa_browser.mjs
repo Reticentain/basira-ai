@@ -1,13 +1,13 @@
 /**
  * tests/e2e/test_pwa_browser.mjs
  * ==============================
- * Playwright (Chromium) end-to-end browser test for the offline Basira AI PWA:
+ * Playwright (Chromium) end-to-end browser test at 390x844 for the offline Basira AI PWA:
  *   1. Serves `app/` under a `/basira-ai/` subpath on 127.0.0.1
- *   2. Loads the page in Chromium and waits until the ONNX session is ready
- *      (`#captureLabel` enabled, no 404s or console errors)
- *   3. Uploads a synthetic fundus-like PNG and asserts `#resultSection` + disclaimer
- *   4. Waits for Service Worker caching, switches context offline (`setOffline(true)`),
- *      reloads, and asserts the app + inference still work offline.
+ *   2. Captures 4 splash frames, verifies splash finishes & home screen becomes usable
+ *   3. Uploads synthetic fundus, blurry/retake, and non-eye images in English & Urdu,
+ *      asserting result states, disclaimer, and zero console/page/HTTP>=400 errors
+ *   4. Saves screenshots to reports/ui_screenshots/
+ *   5. Switches context offline (`setOffline(true)`), reloads, and verifies offline inference.
  *
  * Usage:
  *   npm install --no-save playwright
@@ -18,15 +18,19 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
+const require = createRequire(import.meta.url);
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const APP_DIR = path.join(REPO_ROOT, "app");
+const SHOT_DIR = path.join(REPO_ROOT, "reports", "ui_screenshots");
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -38,6 +42,7 @@ const MIME_TYPES = {
   ".wasm": "application/wasm",
   ".onnx": "application/octet-stream",
   ".png": "image/png",
+  ".svg": "image/svg+xml",
   ".woff2": "font/woff2",
 };
 
@@ -61,6 +66,21 @@ function makeChunk(type, data) {
   return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
 
+function encodePng(width, height, raw) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const idat = zlib.deflateSync(raw);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makeChunk("IHDR", ihdr),
+    makeChunk("IDAT", idat),
+    makeChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
 function createSyntheticFundusPng(width = 320, height = 240) {
   const raw = Buffer.alloc(height * (1 + width * 3));
   const cy = height / 2;
@@ -69,7 +89,7 @@ function createSyntheticFundusPng(width = 320, height = 240) {
 
   for (let y = 0; y < height; y++) {
     const rowStart = y * (1 + width * 3);
-    raw[rowStart] = 0; // filter type 0
+    raw[rowStart] = 0;
     for (let x = 0; x < width; x++) {
       const px = rowStart + 1 + x * 3;
       const d = Math.hypot(x - cx, y - cy);
@@ -81,19 +101,33 @@ function createSyntheticFundusPng(width = 320, height = 240) {
       }
     }
   }
+  return encodePng(width, height, raw);
+}
 
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // RGB
-  const idat = zlib.deflateSync(raw);
-  return Buffer.concat([
-    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-    makeChunk("IHDR", ihdr),
-    makeChunk("IDAT", idat),
-    makeChunk("IEND", Buffer.alloc(0)),
-  ]);
+function createNoisyRetakePng(width = 320, height = 240) {
+  const raw = Buffer.alloc(height * (1 + width * 3));
+  const cy = height / 2;
+  const cx = width / 2;
+  const r = Math.min(width, height) * 0.42;
+  let rng = 1337;
+  const nextRand = () => {
+    rng = (rng * 1664525 + 1013904223) >>> 0;
+    return (rng / 0xffffffff) - 0.5;
+  };
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (1 + width * 3);
+    raw[rowStart] = 0;
+    for (let x = 0; x < width; x++) {
+      const px = rowStart + 1 + x * 3;
+      if (Math.hypot(x - cx, y - cy) <= r) {
+        const n = Math.round(nextRand() * 90);
+        raw[px] = Math.min(255, Math.max(0, 170 + n));
+        raw[px + 1] = Math.min(255, Math.max(0, 90 + n));
+        raw[px + 2] = Math.min(255, Math.max(0, 45 + Math.floor(n / 2)));
+      }
+    }
+  }
+  return encodePng(width, height, raw);
 }
 
 function createNonEyePng(width = 320, height = 240) {
@@ -108,18 +142,7 @@ function createNonEyePng(width = 320, height = 240) {
       raw[px + 2] = 220;
     }
   }
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8;
-  ihdr[9] = 2;
-  const idat = zlib.deflateSync(raw);
-  return Buffer.concat([
-    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-    makeChunk("IHDR", ihdr),
-    makeChunk("IDAT", idat),
-    makeChunk("IEND", Buffer.alloc(0)),
-  ]);
+  return encodePng(width, height, raw);
 }
 
 function startSubpathServer(subpath = "/basira-ai") {
@@ -156,19 +179,33 @@ async function main() {
   try {
     playwright = await import("playwright");
   } catch {
-    console.error("Playwright is not installed. Run: npm install --no-save playwright && npx playwright install chromium");
-    process.exit(1);
+    try {
+      playwright = require("playwright-core");
+    } catch {
+      console.error("Playwright is not installed. Run: npm install --no-save playwright && npx playwright install chromium");
+      process.exit(1);
+    }
   }
 
+  fs.mkdirSync(SHOT_DIR, { recursive: true });
   const { server, baseUrl } = await startSubpathServer("/basira-ai");
   const tmpPng = path.join(os.tmpdir(), `basira_e2e_fundus_${process.pid}.png`);
+  const tmpBlurPng = path.join(os.tmpdir(), `basira_e2e_blur_${process.pid}.png`);
   const tmpNonEyePng = path.join(os.tmpdir(), `basira_e2e_noneye_${process.pid}.png`);
   fs.writeFileSync(tmpPng, createSyntheticFundusPng(320, 240));
+  fs.writeFileSync(tmpBlurPng, createNoisyRetakePng(320, 240));
   fs.writeFileSync(tmpNonEyePng, createNonEyePng(320, 240));
 
-  const browser = await playwright.chromium.launch({ headless: true });
+  const launchOpts = { headless: true };
+  if (process.env.PLAYWRIGHT_EXECUTABLE_PATH) {
+    launchOpts.executablePath = process.env.PLAYWRIGHT_EXECUTABLE_PATH;
+  } else if (process.platform === "win32") {
+    const winChrome = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+    if (fs.existsSync(winChrome)) launchOpts.executablePath = winChrome;
+  }
+  const browser = await playwright.chromium.launch(launchOpts);
   try {
-    const context = await browser.newContext();
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const page = await context.newPage();
 
     const consoleErrors = [];
@@ -182,26 +219,39 @@ async function main() {
       if (resp.status() >= 400) badResponses.push(`${resp.status()} ${resp.url()}`);
     });
 
-    // 1. Online load under /basira-ai/ subpath
+    // 1. Load under /basira-ai/ and capture 4 splash frames (~3s)
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    const splashVisible = await page.isVisible("#splashScreen");
+    assert.equal(splashVisible, true, "Splash screen must appear on launch");
+    for (let i = 1; i <= 4; i++) {
+      await page.screenshot({ path: path.join(SHOT_DIR, `splash_frame_${i}.png`) });
+      await page.waitForTimeout(650);
+    }
+
+    // Wait for splash to finish and model session to be ready
     await page.waitForFunction(
       () => {
+        const sp = document.getElementById("splashScreen");
         const lbl = document.getElementById("captureLabel");
-        return lbl && !lbl.classList.contains("disabled");
+        return sp && sp.classList.contains("is-done") && lbl && !lbl.classList.contains("disabled");
       },
       { timeout: 60000 }
     );
     const onlineStatus = await page.textContent("#runtimeStatus");
     assert.ok(onlineStatus && onlineStatus.includes("Ready"), `Unexpected status: ${onlineStatus}`);
+    await page.screenshot({ path: path.join(SHOT_DIR, "home_en.png") });
+    await page.click("#langToggle");
+    await page.screenshot({ path: path.join(SHOT_DIR, "home_ur.png") });
+    await page.click("#langToggle");
 
-    // Wait for Service Worker precache to finish
+    // Wait for Service Worker precache
     await page.evaluate(async () => {
       if ("serviceWorker" in navigator) {
         await navigator.serviceWorker.ready;
       }
     });
 
-    // Upload synthetic fundus PNG
+    // 2. Upload synthetic fundus image (EN)
     await page.setInputFiles("#fileInput", tmpPng);
     await page.waitForFunction(
       () => !document.getElementById("resultSection").classList.contains("hidden"),
@@ -209,12 +259,25 @@ async function main() {
     );
     const discOnline = await page.textContent("#disclaimerText");
     assert.ok(discOnline && discOnline.toLowerCase().includes("not a medical device"));
-    assert.equal(consoleErrors.length, 0, `Console errors online: ${consoleErrors.join("; ")}`);
-    assert.equal(pageErrors.length, 0, `Page errors online: ${pageErrors.join("; ")}`);
-    assert.equal(badResponses.length, 0, `HTTP >=400 responses online: ${badResponses.join("; ")}`);
-    console.log("[PASS] Online /basira-ai/ PWA session ready, inference & disclaimer verified.");
+    await page.screenshot({ path: path.join(SHOT_DIR, "result_fundus_en.png") });
 
-    // 1b. Upload a non-eye image and verify "Not a retinal image" with no referral result
+    // Toggle Urdu & capture Urdu result + home
+    await page.click("#langToggle");
+    await page.screenshot({ path: path.join(SHOT_DIR, "result_fundus_ur.png") });
+    await page.click("#langToggle");
+
+    // 3. Upload blurry/flat fundus (Retake notice)
+    await page.setInputFiles("#fileInput", tmpBlurPng);
+    await page.waitForFunction(
+      () => !document.getElementById("retakeBox").classList.contains("hidden"),
+      { timeout: 60000 }
+    );
+    await page.screenshot({ path: path.join(SHOT_DIR, "retake_en.png") });
+    await page.click("#langToggle");
+    await page.screenshot({ path: path.join(SHOT_DIR, "retake_ur.png") });
+    await page.click("#langToggle");
+
+    // 4. Upload non-eye image -> "Not a retinal image" & no referral result
     await page.setInputFiles("#fileInput", tmpNonEyePng);
     await page.waitForFunction(
       () => !document.getElementById("retakeBox").classList.contains("hidden"),
@@ -225,10 +288,18 @@ async function main() {
       document.getElementById("screeningBox").classList.contains("hidden")
     );
     assert.equal(retakeTitle, "Not a retinal image");
-    assert.equal(screeningHidden, true, "Referral screeningBox must stay hidden for non-eye image");
-    console.log("[PASS] Non-eye image rejected with 'Not a retinal image' and no referral result.");
+    assert.equal(screeningHidden, true);
+    await page.screenshot({ path: path.join(SHOT_DIR, "not_retinal_en.png") });
+    await page.click("#langToggle");
+    await page.screenshot({ path: path.join(SHOT_DIR, "not_retinal_ur.png") });
+    await page.click("#langToggle");
 
-    // 2. Offline reload with network blocked
+    assert.equal(consoleErrors.length, 0, `Console errors online: ${consoleErrors.join("; ")}`);
+    assert.equal(pageErrors.length, 0, `Page errors online: ${pageErrors.join("; ")}`);
+    assert.equal(badResponses.length, 0, `HTTP >=400 responses online: ${badResponses.join("; ")}`);
+    console.log("[PASS] Online /basira-ai/ splash, EN/UR UI states, and screenshots verified.");
+
+    // 5. Offline reload with network blocked
     await context.setOffline(true);
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.waitForFunction(
@@ -251,8 +322,9 @@ async function main() {
   } finally {
     await browser.close();
     server.close();
-    if (fs.existsSync(tmpPng)) fs.unlinkSync(tmpPng);
-    if (fs.existsSync(tmpNonEyePng)) fs.unlinkSync(tmpNonEyePng);
+    for (const p of [tmpPng, tmpBlurPng, tmpNonEyePng]) {
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    }
   }
 }
 
