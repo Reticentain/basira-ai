@@ -421,7 +421,7 @@
     state.modelCard = await cardResp.json();
 
     // 3. Configure vendored ONNXRuntime Web WASM (no CDN, single-threaded for GitHub Pages)
-    window.ort.env.wasm.wasmPaths = "./vendor/ort/";
+    window.ort.env.wasm.wasmPaths = new URL("./vendor/ort/", document.baseURI).href;
     window.ort.env.wasm.numThreads = 1;
 
     try {
