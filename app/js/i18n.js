@@ -68,6 +68,25 @@
       errorTitle: "Unable to process image",
       errorProcessing: "Processing failed",
       errorNotReady: "Offline AI model is still loading. Please wait a moment and try again.",
+      howItWorksLink: "How it works",
+      instTitle: "How Basira AI works",
+      instWhatTitle: "What Basira AI is",
+      instWhatBody:
+        "An offline screening aid for diabetic retinopathy. It is decision support — not a medical diagnosis and not a medical device. Everything runs on this device; photos are never uploaded.",
+      instPhotoTitle: "How to take a good photo",
+      instPhotoBody:
+        "Use retinal (fundus) photos only. Keep the retina centred and in focus with even lighting and no glare, showing the whole round retina. Retake the photo if the app asks.",
+      instStepsTitle: "What happens next",
+      instStep1: "Image quality check — may ask for a retake or flag non-retinal photos.",
+      instStep2: "The model estimates a referable risk score on this device.",
+      instStep3: 'The result is shown as "Refer" or "No referral".',
+      instResultTitle: "How the result works",
+      instResultTemplate:
+        'Basira AI does not give a 0–4 severity grade. It estimates the probability of referable diabetic retinopathy (moderate or worse) and compares it with a fixed threshold ({threshold}) chosen so that about {spec}% of healthy eyes are correctly cleared. "Refer" means see an eye specialist; "No referral" does not mean the eyes are healthy — people with diabetes still need regular screening.',
+      instLimitsTitle: "Limits",
+      instLimitsBody:
+        "Not validated on photos taken with phone cameras. Accuracy is lower on poor-quality images. The optional heat map is a coarse hint and not a lesion locator.",
+      instContinue: "Continue",
     },
     ur: {
       dir: "rtl",
@@ -123,6 +142,25 @@
       errorTitle: "تصویر پر عمل نہیں ہو سکا",
       errorProcessing: "پروسیسنگ میں خرابی",
       errorNotReady: "آف لائن اے آئی ماڈل ابھی لوڈ ہو رہا ہے۔ براہِ کرم تھوڑا انتظار کریں اور دوبارہ کوشش کریں۔",
+      howItWorksLink: "یہ کیسے کام کرتا ہے",
+      instTitle: "بصیرہ اے آئی کیسے کام کرتا ہے",
+      instWhatTitle: "بصیرہ اے آئی کیا ہے",
+      instWhatBody:
+        "یہ ذیابیطس کی وجہ سے آنکھ کے پردے (ریٹینا) کی بیماری کی آف لائن اسکریننگ میں مددگار ٹول ہے۔ یہ صرف فیصلے میں معاونت ہے — حتمی طبی تشخیص یا طبی آلہ نہیں ہے۔ سب کچھ اسی ڈیوائس پر چلتا ہے؛ تصاویر کبھی اپ لوڈ نہیں ہوتیں۔",
+      instPhotoTitle: "اچھی تصویر کیسے لیں",
+      instPhotoBody:
+        "صرف ریٹینا (فنڈس) کی تصویر استعمال کریں۔ پورا گول ریٹینا واضح، مرکز میں، اور یکساں روشنی میں بغیر چمک کے نظر آنا چاہیے۔ اگر ایپ کہے تو تصویر دوبارہ لیں۔",
+      instStepsTitle: "آگے کیا ہوتا ہے",
+      instStep1: "تصویر کے معیار کی جانچ — کم معیار یا غیر ریٹینا تصویر پر دوبارہ لینے کا کہا جا سکتا ہے۔",
+      instStep2: "ماڈل اسی ڈیوائس پر خطرے کا اسکور نکالتا ہے۔",
+      instStep3: 'نتیجہ "ریفر کریں" یا "ریفرل کی ضرورت نہیں" کی صورت میں دکھایا جاتا ہے۔',
+      instResultTitle: "نتیجہ کیسے طے ہوتا ہے",
+      instResultTemplate:
+        'یہ ایپ 0 سے 4 تک بیماری کا درجہ نہیں دیتی۔ یہ درمیانی یا اس سے زیادہ درجے کی ریٹینوپیتھی کے امکان کا اندازہ لگاتی ہے اور اسے ایک مقررہ حد ({threshold}) سے پرکھتی ہے جو اس طرح چنی گئی ہے کہ تقریباً {spec}% صحت مند آنکھیں درست طور پر کلیئر ہوں۔ "ریفر کریں" کا مطلب ہے آنکھوں کے ماہر ڈاکٹر سے ملیں؛ "ریفرل کی ضرورت نہیں" کا مطلب یہ نہیں کہ آنکھیں مکمل صحت مند ہیں — ذیابیطس کے مریضوں کو باقاعدہ معائنہ کرانا ضروری ہے۔',
+      instLimitsTitle: "حدود",
+      instLimitsBody:
+        "فون کیمرے سے لی گئی تصاویر پر اس کی توثیق نہیں ہوئی۔ خراب معیار کی تصاویر پر درستگی کم ہو جاتی ہے۔ اختیاری ہیٹ میپ صرف ایک عمومی اشارہ ہے، زخم کی درست جگہ بتانے والا آلہ نہیں۔",
+      instContinue: "جاری رکھیں",
     },
   };
 

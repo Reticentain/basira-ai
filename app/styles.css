@@ -103,7 +103,7 @@ html[dir="rtl"] body {
   padding: 24px;
   cursor: pointer;
   overflow: hidden;
-  animation: splashFadeOut 0.45s ease-out 2.65s forwards;
+  animation: splashFadeOut 0.45s ease-out 5.55s forwards;
 }
 
 .splash-screen.is-done {
@@ -129,13 +129,13 @@ html[dir="rtl"] body {
   color: var(--teal);
   letter-spacing: -0.02em;
   white-space: nowrap;
-  animation: wordmarkSlideRTL 1.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: wordmarkSlideRTL 4.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .sp-ch {
   display: inline-block;
   transform-origin: center center;
-  animation: letterCollapse 0.55s ease-in calc(0.95s + var(--i) * 0.04s) forwards;
+  animation: letterCollapse 0.8s ease-in calc(3.0s + var(--i) * 0.05s) forwards;
 }
 
 .sp-gap {
@@ -149,18 +149,18 @@ html[dir="rtl"] body {
   background: var(--coral);
   border: 2px solid var(--teal-dark);
   opacity: 0;
-  animation: dotPop 0.55s ease-out 1.4s forwards;
+  animation: dotPop 0.65s ease-out 3.85s forwards;
 }
 
 .splash-eye {
   opacity: 0;
   transform: scale(0.15);
-  animation: eyeOpen 0.55s cubic-bezier(0.16, 1, 0.3, 1) 1.75s forwards;
+  animation: eyeOpen 0.8s cubic-bezier(0.16, 1, 0.3, 1) 4.2s forwards;
 }
 
 .eye-blink-group {
   transform-origin: 80px 50px;
-  animation: eyeBlink 0.45s ease-in-out 2.15s 1;
+  animation: eyeBlink 0.55s ease-in-out 4.8s 1;
 }
 
 .splash-urdu {
@@ -170,7 +170,7 @@ html[dir="rtl"] body {
   font-weight: 700;
   color: var(--teal);
   opacity: 0;
-  animation: urduReveal 0.4s ease-out 1.95s forwards;
+  animation: urduReveal 0.4s ease-out 4.4s forwards;
 }
 
 .splash-skip {
@@ -183,6 +183,8 @@ html[dir="rtl"] body {
   color: var(--teal);
   border-bottom: 1px solid var(--teal);
   padding-bottom: 2px;
+  opacity: 0;
+  animation: urduReveal 0.3s ease-out 1.5s forwards;
 }
 
 @keyframes wordmarkSlideRTL {
@@ -190,11 +192,11 @@ html[dir="rtl"] body {
     transform: translateX(65vw);
     opacity: 0;
   }
-  30% {
+  28.6% {
     transform: translateX(0);
     opacity: 1;
   }
-  60% {
+  71.4% {
     transform: translateX(0);
     opacity: 1;
   }
@@ -274,7 +276,11 @@ html[dir="rtl"] body {
 
 @media (prefers-reduced-motion: reduce) {
   .splash-screen {
-    animation: splashFadeOut 0.2s linear 0.7s forwards;
+    animation: splashFadeOut 0.25s linear 1.8s forwards;
+  }
+  .splash-skip {
+    animation: none;
+    opacity: 1;
   }
   .splash-wordmark,
   .sp-ch,
@@ -632,4 +638,72 @@ input[type="file"].hidden-input {
 
 .hidden {
   display: none !important;
+}
+
+/* ── "How it works" Instructions Screen ── */
+.inst-heading {
+  margin: 0 0 14px;
+  font-family: var(--font-display);
+  font-size: 1.3rem;
+  color: var(--teal);
+  border-bottom: 2px solid var(--border);
+  padding-bottom: 8px;
+}
+
+.inst-block {
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--surface-alt);
+}
+
+.inst-block h3 {
+  margin: 0 0 6px;
+  font-family: var(--font-display);
+  font-size: 1rem;
+  color: var(--teal);
+}
+
+.inst-block p {
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+
+.inst-steps {
+  margin: 0;
+  padding-inline-start: 22px;
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+
+.inst-steps li {
+  margin-bottom: 4px;
+}
+
+.inst-continue-btn {
+  margin-top: 8px;
+}
+
+.action-links {
+  margin-top: 10px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.link-btn {
+  min-height: 48px;
+  background: transparent;
+  color: var(--teal);
+  border: 1px solid var(--border);
+  padding: 8px 14px;
+  font-family: var(--font-body);
+  font-size: 0.9rem;
+  font-weight: 700;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.link-btn:hover,
+.link-btn:focus-visible {
+  background: var(--surface-alt);
 }
