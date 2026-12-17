@@ -16,6 +16,7 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
@@ -192,9 +193,29 @@ async function main() {
   const tmpPng = path.join(os.tmpdir(), `basira_e2e_fundus_${process.pid}.png`);
   const tmpBlurPng = path.join(os.tmpdir(), `basira_e2e_blur_${process.pid}.png`);
   const tmpNonEyePng = path.join(os.tmpdir(), `basira_e2e_noneye_${process.pid}.png`);
+  const tmpLargeJpg = path.join(os.tmpdir(), `basira_e2e_4000x3000_exif6_${process.pid}.jpg`);
   fs.writeFileSync(tmpPng, createSyntheticFundusPng(320, 240));
   fs.writeFileSync(tmpBlurPng, createNoisyRetakePng(320, 240));
   fs.writeFileSync(tmpNonEyePng, createNonEyePng(320, 240));
+  execFileSync("python", [
+    "-c",
+    `
+import sys, numpy as np
+from PIL import Image
+w, h = 4000, 3000
+arr = np.zeros((h, w, 3), dtype=np.uint8)
+yy, xx = np.ogrid[:h, :w]
+mask = (xx - w // 2) ** 2 + (yy - h // 2) ** 2 <= int(min(h, w) * 0.42) ** 2
+arr[..., 0] = np.where(mask, 175, 0)
+arr[..., 1] = np.where(mask, 95, 0)
+arr[..., 2] = np.where(mask, 50, 0)
+im = Image.fromarray(arr, mode="RGB")
+exif = im.getexif()
+exif[0x0112] = 6  # Orientation = 6 (90 CW)
+im.save(sys.argv[1], format="JPEG", quality=85, exif=exif.tobytes())
+`,
+    tmpLargeJpg,
+  ]);
 
   const launchOpts = { headless: true };
   if (process.env.PLAYWRIGHT_EXECUTABLE_PATH) {
@@ -294,6 +315,19 @@ async function main() {
     await page.screenshot({ path: path.join(SHOT_DIR, "not_retinal_ur.png") });
     await page.click("#langToggle");
 
+    // 4b. Upload 4000x3000 JPEG with EXIF Orientation=6 and assert result or error appears in < 10s
+    const tLarge0 = Date.now();
+    await page.setInputFiles("#fileInput", tmpLargeJpg);
+    await page.waitForFunction(
+      () =>
+        !document.getElementById("resultSection").classList.contains("hidden") ||
+        !document.getElementById("errorBanner").classList.contains("hidden"),
+      { timeout: 10000 }
+    );
+    const largeElapsedMs = Date.now() - tLarge0;
+    assert.ok(largeElapsedMs < 10000, `4000x3000 EXIF-6 took ${largeElapsedMs} ms (>= 10000 ms)`);
+    console.log(`[PASS] 4000x3000 EXIF-6 JPEG processed in ${largeElapsedMs} ms (< 10000 ms).`);
+
     assert.equal(consoleErrors.length, 0, `Console errors online: ${consoleErrors.join("; ")}`);
     assert.equal(pageErrors.length, 0, `Page errors online: ${pageErrors.join("; ")}`);
     assert.equal(badResponses.length, 0, `HTTP >=400 responses online: ${badResponses.join("; ")}`);
@@ -322,7 +356,7 @@ async function main() {
   } finally {
     await browser.close();
     server.close();
-    for (const p of [tmpPng, tmpBlurPng, tmpNonEyePng]) {
+    for (const p of [tmpPng, tmpBlurPng, tmpNonEyePng, tmpLargeJpg]) {
       if (fs.existsSync(p)) fs.unlinkSync(p);
     }
   }

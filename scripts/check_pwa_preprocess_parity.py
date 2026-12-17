@@ -28,7 +28,7 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -64,10 +64,23 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--run-name", type=str, default="b0_referable_augrobust_s42", help="Run name.")
     parser.add_argument("--raw-dir", type=str, default=None, help="Directory of original uncached fundus images (e.g. APTOS).")
     parser.add_argument("--n", type=int, default=20, help="Number of raw fundus images to evaluate.")
+    parser.add_argument("--max-decode-side", type=int, default=1024, help="Cap longest decoded side to match PWA decodeImageFileToRgba (<= 1024).")
     parser.add_argument("--onnx", type=str, default=None, help="Optional fp16 ONNX model path for logit parity.")
     parser.add_argument("--report-dir", type=str, default=None, help="Report directory override.")
     parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="Config overrides.")
     return parser.parse_args(argv)
+
+
+def cap_longest_side_pil(im: Image.Image, max_side: int = 1024) -> np.ndarray:
+    """Apply EXIF orientation and cap longest side to max_side (matching PWA decodeImageFileToRgba)."""
+    im_rgb = ImageOps.exif_transpose(im).convert("RGB")
+    if max_side > 0 and max(im_rgb.size) > max_side:
+        w, h = im_rgb.size
+        scale = max_side / float(max(w, h))
+        dst_w = max(1, int(round(w * scale)))
+        dst_h = max(1, int(round(h * scale)))
+        im_rgb = im_rgb.resize((dst_w, dst_h), Image.Resampling.BICUBIC)
+    return np.array(im_rgb, dtype=np.uint8)
 
 
 def run_js_preprocess_batch(
@@ -380,7 +393,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     names: list[str] = []
     for p in files:
         with Image.open(p) as im:
-            imgs.append(np.array(im.convert("RGB"), dtype=np.uint8))
+            imgs.append(cap_longest_side_pil(im, max_side=int(args.max_decode_side)))
             names.append(p.name)
 
     onnx_p = pathlib.Path(args.onnx) if args.onnx else (pathlib.Path(cfg.output.checkpoints) / run_name / "onnx" / f"{run_name}_fp16.onnx")

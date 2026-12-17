@@ -262,21 +262,52 @@
     }
   }
 
+  const MAX_DECODE_SIDE = 1024;
+
+  function showErrorBanner(title, message) {
+    const banner = el("errorBanner");
+    if (!banner) return;
+    el("errorBannerTitle").textContent = title;
+    el("errorBannerText").textContent = message;
+    banner.classList.remove("hidden");
+  }
+
+  function hideErrorBanner() {
+    const banner = el("errorBanner");
+    if (banner) banner.classList.add("hidden");
+  }
+
   async function decodeImageFileToRgba(file) {
     const bitmap = await createImageBitmap(file);
+    let dstW = bitmap.width;
+    let dstH = bitmap.height;
+    const longest = Math.max(dstW, dstH);
+    if (longest > MAX_DECODE_SIDE && longest > 0) {
+      const scale = MAX_DECODE_SIDE / longest;
+      dstW = Math.max(1, Math.round(dstW * scale));
+      dstH = Math.max(1, Math.round(dstH * scale));
+    }
     const canvas = document.createElement("canvas");
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    const ctx = canvas.getContext("2d");
-    ctx.drawImage(bitmap, 0, 0);
-    const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+    canvas.width = dstW;
+    canvas.height = dstH;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bitmap, 0, 0, dstW, dstH);
+    const imgData = ctx.getImageData(0, 0, dstW, dstH);
     if (bitmap.close) bitmap.close();
     return { data: new Uint8Array(imgData.data.buffer), width: imgData.width, height: imgData.height };
   }
 
   async function processFile(file) {
-    if (!file || !state.cv || !state.session || !state.modelCard) return;
+    if (!file) return;
+    const s = window.BasiraI18n.STRINGS[state.lang];
+    if (!state.cv || !state.session || !state.modelCard) {
+      showErrorBanner(s.errorTitle, s.errorNotReady);
+      return;
+    }
 
+    hideErrorBanner();
     el("loadingCard").classList.remove("hidden");
     el("resultSection").classList.add("hidden");
     el("camToggle").checked = false;
@@ -440,6 +471,9 @@
         refer,
         timing,
       });
+    } catch (err) {
+      console.error("[Basira] Image processing error:", err);
+      showErrorBanner(s.errorTitle, `${s.errorProcessing}: ${err && err.message ? err.message : String(err)}`);
     } finally {
       el("loadingCard").classList.add("hidden");
     }
@@ -452,6 +486,14 @@
 
     el("langToggle").addEventListener("click", () => {
       applyLanguage(state.lang === "en" ? "ur" : "en");
+    });
+
+    el("captureLabel").addEventListener("click", (ev) => {
+      if (!state.cv || !state.session || !state.modelCard) {
+        ev.preventDefault();
+        const s = window.BasiraI18n.STRINGS[state.lang];
+        showErrorBanner(s.errorTitle, s.errorNotReady);
+      }
     });
 
     el("fileInput").addEventListener("change", (ev) => {

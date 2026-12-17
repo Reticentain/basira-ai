@@ -65,6 +65,18 @@
       <p id="analyzingText">Checking image quality &amp; running inference...</p>
     </section>
 
+    <section id="errorBanner" class="card retake-box hidden" role="alert">
+      <div class="notice-head">
+        <svg class="state-icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+          <path d="M12 2 L22 20 L2 20 Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="miter" />
+          <line x1="12" y1="9" x2="12" y2="14" stroke="currentColor" stroke-width="2.2" />
+          <rect x="11" y="16" width="2" height="2" fill="currentColor" />
+        </svg>
+        <h2 id="errorBannerTitle">Error</h2>
+      </div>
+      <p id="errorBannerText"></p>
+    </section>
+
     <section id="resultSection" class="card hidden">
       <div class="preview-wrap">
         <canvas id="previewCanvas" width="256" height="256"></canvas>
