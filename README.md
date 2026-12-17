@@ -4,13 +4,6 @@
 
 Air University, Islamabad — NCSA | Artificial Intelligence, Fall 2026
 
-| Team Member | Roll No. |
-|---|---|
-| Areeza Batool | 242367 |
-| Hammad Farid | 242355 |
-| Ain Anshara | 242303 |
-
-**Instructor:** Bilal Saleem &nbsp;·&nbsp; **Supervisor:** NCSA, Air University
 
 > **Scope:** This is a university course project. Basira AI is decision support,
 > not a medical device. All results are from retrospective public data and must not
