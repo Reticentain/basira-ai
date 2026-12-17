@@ -240,21 +240,39 @@ im.save(sys.argv[1], format="JPEG", quality=85, exif=exif.tobytes())
       if (resp.status() >= 400) badResponses.push(`${resp.status()} ${resp.url()}`);
     });
 
-    // 1. Load under /basira-ai/ and capture 4 splash frames (~3s)
+    // 1. Load under /basira-ai/ and capture 4 splash frames (~6s timeline)
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
     const splashVisible = await page.isVisible("#splashScreen");
     assert.equal(splashVisible, true, "Splash screen must appear on launch");
+    const splashDelaysMs = [500, 1500, 1800, 1100];
     for (let i = 1; i <= 4; i++) {
+      await page.waitForTimeout(splashDelaysMs[i - 1]);
       await page.screenshot({ path: path.join(SHOT_DIR, `splash_frame_${i}.png`) });
-      await page.waitForTimeout(650);
     }
 
-    // Wait for splash to finish and model session to be ready
+    // Wait for splash to finish -> lands on "How it works" instructions screen
     await page.waitForFunction(
       () => {
         const sp = document.getElementById("splashScreen");
+        const inst = document.getElementById("instructionsSection");
+        return sp && sp.classList.contains("is-done") && inst && !inst.classList.contains("hidden");
+      },
+      { timeout: 60000 }
+    );
+    await page.screenshot({ path: path.join(SHOT_DIR, "instructions_en.png") });
+    await page.click("#langToggle");
+    const instDirUr = await page.evaluate(() => document.documentElement.dir);
+    assert.equal(instDirUr, "rtl", "Instructions screen must switch to RTL in Urdu");
+    await page.screenshot({ path: path.join(SHOT_DIR, "instructions_ur.png") });
+    await page.click("#langToggle");
+
+    // Click Continue -> upload screen, wait for model session ready
+    await page.click("#instructionsContinueBtn");
+    await page.waitForFunction(
+      () => {
+        const up = document.getElementById("uploadFlow");
         const lbl = document.getElementById("captureLabel");
-        return sp && sp.classList.contains("is-done") && lbl && !lbl.classList.contains("disabled");
+        return up && !up.classList.contains("hidden") && lbl && !lbl.classList.contains("disabled");
       },
       { timeout: 60000 }
     );
@@ -301,7 +319,11 @@ im.save(sys.argv[1], format="JPEG", quality=85, exif=exif.tobytes())
     // 4. Upload non-eye image -> "Not a retinal image" & no referral result
     await page.setInputFiles("#fileInput", tmpNonEyePng);
     await page.waitForFunction(
-      () => !document.getElementById("retakeBox").classList.contains("hidden"),
+      () => {
+        const box = document.getElementById("retakeBox");
+        const title = document.getElementById("retakeTitle");
+        return box && !box.classList.contains("hidden") && title && title.textContent === "Not a retinal image";
+      },
       { timeout: 60000 }
     );
     const retakeTitle = await page.textContent("#retakeTitle");
@@ -333,9 +355,18 @@ im.save(sys.argv[1], format="JPEG", quality=85, exif=exif.tobytes())
     assert.equal(badResponses.length, 0, `HTTP >=400 responses online: ${badResponses.join("; ")}`);
     console.log("[PASS] Online /basira-ai/ splash, EN/UR UI states, and screenshots verified.");
 
-    // 5. Offline reload with network blocked
+    // 5. Offline reload with network blocked (splash -> instructions -> Continue -> upload)
     await context.setOffline(true);
     await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForFunction(
+      () => {
+        const sp = document.getElementById("splashScreen");
+        const inst = document.getElementById("instructionsSection");
+        return sp && sp.classList.contains("is-done") && inst && !inst.classList.contains("hidden");
+      },
+      { timeout: 60000 }
+    );
+    await page.click("#instructionsContinueBtn");
     await page.waitForFunction(
       () => {
         const lbl = document.getElementById("captureLabel");

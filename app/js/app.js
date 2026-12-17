@@ -27,9 +27,11 @@
     lastFeatureShape: null,
     lastResult: null,
     splashShown: false,
+    splashSkipEnabled: false,
   };
 
-  function dismissSplash() {
+  function dismissSplash(force = false) {
+    if (!force && !state.splashSkipEnabled) return;
     const splash = el("splashScreen");
     if (!splash) return;
     splash.classList.add("is-done");
@@ -43,19 +45,40 @@
       return;
     }
     state.splashShown = true;
-    splash.addEventListener("click", dismissSplash);
+    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) {
+      state.splashSkipEnabled = true;
+    } else {
+      setTimeout(() => {
+        state.splashSkipEnabled = true;
+      }, 1500);
+    }
+    splash.addEventListener("click", () => dismissSplash(false));
     splash.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" || ev.key === " " || ev.key === "Escape") {
-        dismissSplash();
+        dismissSplash(false);
       }
     });
     splash.addEventListener("animationend", (ev) => {
       if (ev.animationName === "splashFadeOut") {
-        dismissSplash();
+        dismissSplash(true);
       }
     });
-    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    setTimeout(dismissSplash, reduced ? 950 : 3200);
+    setTimeout(() => dismissSplash(true), reduced ? 2100 : 6100);
+  }
+
+  function showInstructionsScreen() {
+    const inst = el("instructionsSection");
+    const up = el("uploadFlow");
+    if (inst) inst.classList.remove("hidden");
+    if (up) up.classList.add("hidden");
+  }
+
+  function showUploadScreen() {
+    const inst = el("instructionsSection");
+    const up = el("uploadFlow");
+    if (inst) inst.classList.add("hidden");
+    if (up) up.classList.remove("hidden");
   }
 
   function el(id) {
@@ -93,6 +116,29 @@
     if (el("splashSkipHint")) el("splashSkipHint").textContent = s.splashSkip;
     if (el("splashUrduName")) {
       el("splashUrduName").classList.toggle("hidden", state.lang !== "ur");
+    }
+
+    if (el("instTitle")) {
+      el("instTitle").textContent = s.instTitle;
+      el("instWhatTitle").textContent = s.instWhatTitle;
+      el("instWhatBody").textContent = s.instWhatBody;
+      el("instPhotoTitle").textContent = s.instPhotoTitle;
+      el("instPhotoBody").textContent = s.instPhotoBody;
+      el("instStepsTitle").textContent = s.instStepsTitle;
+      el("instStep1").textContent = s.instStep1;
+      el("instStep2").textContent = s.instStep2;
+      el("instStep3").textContent = s.instStep3;
+      el("instResultTitle").textContent = s.instResultTitle;
+      const cal = state.modelCard?.calibration || {};
+      const thrStr = cal.operating_threshold != null ? Number(cal.operating_threshold).toFixed(4) : "—";
+      const specStr = cal.target_specificity != null ? String(Math.round(Number(cal.target_specificity) * 100)) : "90";
+      el("instResultBody").textContent = s.instResultTemplate
+        .replace("{threshold}", thrStr)
+        .replace("{spec}", specStr);
+      el("instLimitsTitle").textContent = s.instLimitsTitle;
+      el("instLimitsBody").textContent = s.instLimitsBody;
+      el("instructionsContinueBtn").textContent = s.instContinue;
+      el("openInstructionsBtn").textContent = s.howItWorksLink;
     }
 
     if (state.session) {
@@ -487,6 +533,13 @@
     el("langToggle").addEventListener("click", () => {
       applyLanguage(state.lang === "en" ? "ur" : "en");
     });
+
+    if (el("instructionsContinueBtn")) {
+      el("instructionsContinueBtn").addEventListener("click", showUploadScreen);
+    }
+    if (el("openInstructionsBtn")) {
+      el("openInstructionsBtn").addEventListener("click", showInstructionsScreen);
+    }
 
     el("captureLabel").addEventListener("click", (ev) => {
       if (!state.cv || !state.session || !state.modelCard) {

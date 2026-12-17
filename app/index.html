@@ -49,11 +49,52 @@
       <span id="offlineBadge" class="badge">Offline-capable PWA</span>
     </section>
 
+    <!-- "How it works" instructions screen (shown after splash on every launch) -->
+    <section id="instructionsSection" class="card instructions-card">
+      <h2 id="instTitle" class="inst-heading">How Basira AI works</h2>
+
+      <div class="inst-block">
+        <h3 id="instWhatTitle">What Basira AI is</h3>
+        <p id="instWhatBody"></p>
+      </div>
+
+      <div class="inst-block">
+        <h3 id="instPhotoTitle">How to take a good photo</h3>
+        <p id="instPhotoBody"></p>
+      </div>
+
+      <div class="inst-block">
+        <h3 id="instStepsTitle">What happens next</h3>
+        <ol class="inst-steps">
+          <li id="instStep1"></li>
+          <li id="instStep2"></li>
+          <li id="instStep3"></li>
+        </ol>
+      </div>
+
+      <div class="inst-block">
+        <h3 id="instResultTitle">How the result works</h3>
+        <p id="instResultBody"></p>
+      </div>
+
+      <div class="inst-block">
+        <h3 id="instLimitsTitle">Limits</h3>
+        <p id="instLimitsBody"></p>
+      </div>
+
+      <button id="instructionsContinueBtn" class="capture-label inst-continue-btn" type="button">Continue</button>
+    </section>
+
+    <div id="uploadFlow" class="hidden">
     <section class="card action-card">
       <label id="captureLabel" class="capture-label" for="fileInput">
         Take Photo / Choose Image
       </label>
       <input id="fileInput" class="hidden-input" type="file" accept="image/*" capture />
+
+      <div class="action-links">
+        <button id="openInstructionsBtn" class="link-btn" type="button">How it works</button>
+      </div>
 
       <div id="customModelRow" class="custom-model-row hidden">
         <label for="onnxInput" id="customModelLabel">Load local .onnx file (optional)</label>
@@ -148,6 +189,7 @@
         </span>
       </div>
     </section>
+    </div>
   </main>
 
   <script src="./vendor/opencv/opencv.js"></script>
