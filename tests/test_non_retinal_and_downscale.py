@@ -120,8 +120,11 @@ def test_retinal_image_check_and_non_retinal_pipeline() -> None:
         fundus_rows=final_rows,
         baseline_fundus_rows=base_rows,
         was_relaxed=was_relaxed,
+        max_eval_per_split=5000,
+        eval_seed=42,
     )
     assert "(a) Real Fundus False-Reject Rate" in md
+    assert "--max-eval-per-split 5000" in md
     assert "Wilson 95% CI" in md
     assert "(b) Non-Retinal Test Set Rejection Rate" in md
     assert "(c) Bound Selection & Provenance" in md
@@ -129,6 +132,23 @@ def test_retinal_image_check_and_non_retinal_pipeline() -> None:
     assert "Not a retinal image" in md
     assert "synthetic_random_noise" in md
     assert "synthetic_text_image" in md
+
+
+def test_non_retinal_subsample_and_cli_flags() -> None:
+    from scripts.test_non_retinal import parse_args as parse_nr_args, stratified_subsample_indices
+
+    args = parse_nr_args(["--max-eval-per-split", "5000", "--cache-features", "--log-every-batches", "5"])
+    assert args.max_eval_per_split == 5000
+    assert args.cache_features is True
+    assert args.log_every_batches == 5
+
+    df = pd.DataFrame({"image_id": [f"i_{i}" for i in range(40)], "grade": [0] * 30 + [2] * 10})
+    idx_all = stratified_subsample_indices(df, None, seed=42)
+    assert len(idx_all) == 40
+    idx_sub = stratified_subsample_indices(df, 20, seed=42)
+    assert len(idx_sub) == 20
+    # Stratified preserves 25% positive rate -> 5 positives out of 20
+    assert int((df.iloc[idx_sub]["grade"].values >= 2).sum()) == 5
 
 
 def test_build_model_card_includes_retinal_check() -> None:

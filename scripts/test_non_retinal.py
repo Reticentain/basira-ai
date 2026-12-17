@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 from typing import Any, Optional
 
 import cv2
@@ -81,6 +82,23 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--public-ood-n", type=int, default=200, help="Images per public OOD dataset.")
     parser.add_argument("--ood-cache-dir", type=str, default="/tmp/basira_public_ood", help="Download cache for public OOD datasets.")
     parser.add_argument("--pca-components", type=int, default=64, help="PCA components for Stage-2 FeatureOODDetector.")
+    parser.add_argument(
+        "--max-eval-per-split",
+        type=int,
+        default=None,
+        help="Optional fixed-seed stratified subsample size per evaluation split (eyepacs_val fitting always uses 100%% of eyepacs_val).",
+    )
+    parser.add_argument(
+        "--cache-features",
+        action="store_true",
+        help="Save and reload extracted ONNX pooled features under reports/<run>/quality/.",
+    )
+    parser.add_argument(
+        "--log-every-batches",
+        type=int,
+        default=10,
+        help="Print ONNX feature-extraction progress every N batches.",
+    )
     parser.add_argument("--report-dir", type=str, default=None, help="Report directory override.")
     parser.add_argument("--device", type=str, default=None, help="Device ('cuda' or 'cpu').")
     parser.add_argument("--seed", type=int, default=42, help="RNG seed for synthetic noise image.")
@@ -314,6 +332,8 @@ def extract_pooled_features_onnx(
     mean: tuple[float, float, float] = (0.485, 0.456, 0.406),
     std: tuple[float, float, float] = (0.229, 0.224, 0.225),
     batch_size: int = 64,
+    label: str = "images",
+    log_every_batches: int = 10,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run ONNX model on Stage-1 uint8 RGB images, returning (logits_1d, pooled_features_2d)."""
     import onnxruntime as ort
@@ -326,9 +346,22 @@ def extract_pooled_features_onnx(
     mean_arr = np.asarray(mean, dtype=np.float32).reshape(1, 3, 1, 1)
     std_arr = np.asarray(std, dtype=np.float32).reshape(1, 3, 1, 1)
 
+    total = len(images_rgb)
+    n_batches = max(1, (total + batch_size - 1) // batch_size)
+    batch_starts = list(range(0, total, batch_size))
+
+    try:
+        from tqdm.auto import tqdm
+        iterator = tqdm(enumerate(batch_starts, start=1), total=n_batches, desc=f"ONNX[{label}]", leave=False)
+    except Exception:
+        iterator = enumerate(batch_starts, start=1)
+
     all_logits: list[np.ndarray] = []
     all_pooled: list[np.ndarray] = []
-    for start in range(0, len(images_rgb), batch_size):
+    t0 = time.perf_counter()
+    done = 0
+
+    for b_idx, start in iterator:
         batch_imgs = images_rgb[start : start + batch_size]
         x = np.stack(batch_imgs, axis=0).astype(np.float32) / 255.0
         x = np.transpose(x, (0, 3, 1, 2))
@@ -336,8 +369,42 @@ def extract_pooled_features_onnx(
         logits, feats = sess.run(None, {in_name: x})
         all_logits.append(np.asarray(logits, dtype=np.float64).reshape(-1))
         all_pooled.append(global_avg_pool_features(np.asarray(feats, dtype=np.float64)))
+        done += len(batch_imgs)
+
+        if (log_every_batches > 0 and b_idx % log_every_batches == 0) or b_idx == n_batches:
+            elapsed = max(1e-6, time.perf_counter() - t0)
+            ips = done / elapsed
+            eta = (total - done) / max(1e-6, ips)
+            print(
+                f"  [feat-extract] {label}: {done:,}/{total:,} ({100.0 * done / max(1, total):.1f}%) | "
+                f"{ips:.1f} img/s | ETA {eta:.1f}s",
+                flush=True,
+            )
 
     return np.concatenate(all_logits, axis=0), np.concatenate(all_pooled, axis=0)
+
+
+def stratified_subsample_indices(
+    df: pd.DataFrame,
+    max_n: Optional[int],
+    seed: int = 42,
+) -> np.ndarray:
+    """Return deterministic stratified subsample indices (or all indices if max_n is None or >= len(df))."""
+    n_total = len(df)
+    if max_n is None or max_n <= 0 or n_total <= max_n:
+        return np.arange(n_total, dtype=np.int64)
+
+    if "grade" in df.columns:
+        y = (df["grade"].values >= 2).astype(int)
+        if len(np.unique(y)) >= 2:
+            from sklearn.model_selection import StratifiedShuffleSplit
+
+            sss = StratifiedShuffleSplit(n_splits=1, train_size=int(max_n), random_state=int(seed))
+            sub_idx, _ = next(sss.split(df, y))
+            return np.sort(sub_idx.astype(np.int64))
+
+    rng = np.random.default_rng(int(seed))
+    return np.sort(rng.choice(n_total, size=int(max_n), replace=False).astype(np.int64))
 
 
 def extract_split_pooled_features_onnx(
@@ -347,8 +414,11 @@ def extract_split_pooled_features_onnx(
     report_dir: pathlib.Path,
     cfg: Any,
     batch_size: int = 64,
+    indices: Optional[np.ndarray] = None,
+    cache_features: bool = False,
+    log_every_batches: int = 10,
 ) -> Optional[np.ndarray]:
-    """Load cached 256x256 images for a fundus split and extract pooled ONNX last_features."""
+    """Load cached 256x256 images for a fundus split and extract (or reload) pooled ONNX last_features."""
     pred_csv = report_dir / f"{dataset_name}_predictions.csv"
     df_split: Optional[pd.DataFrame] = None
     if pred_csv.exists():
@@ -359,7 +429,23 @@ def extract_split_pooled_features_onnx(
         except FileNotFoundError:
             return None
 
+    if indices is not None:
+        df_split = df_split.iloc[indices].reset_index(drop=True)
+
+    cache_file = report_dir / "quality" / f"pooled_features_{dataset_name}_n{len(df_split)}.npz"
+    ids_arr = np.array([str(x).strip() for x in df_split["image_id"].tolist()], dtype=str)
+    if cache_features and cache_file.exists():
+        try:
+            with np.load(cache_file, allow_pickle=False) as npz:
+                if npz["image_ids"].shape == ids_arr.shape and np.array_equal(npz["image_ids"], ids_arr):
+                    pooled_cached = np.asarray(npz["pooled"], dtype=np.float64)
+                    print(f"  [feat-cache] Loaded cached pooled features for {dataset_name}: {pooled_cached.shape}", flush=True)
+                    return pooled_cached
+        except Exception:
+            pass
+
     imgs: list[np.ndarray] = []
+    valid_ids: list[str] = []
     for _, row in df_split.iterrows():
         iid = str(row["image_id"]).strip()
         src = resolve_cache_source(str(row.get("source", dataset_name)))
@@ -367,11 +453,28 @@ def extract_split_pooled_features_onnx(
         if cp.exists():
             with Image.open(cp) as pimg:
                 imgs.append(np.array(pimg.convert("RGB"), dtype=np.uint8))
+                valid_ids.append(iid)
     if not imgs:
         return None
     mean = tuple(float(x) for x in cfg.image.mean)
     std = tuple(float(x) for x in cfg.image.std)
-    _, pooled = extract_pooled_features_onnx(onnx_path, imgs, mean=mean, std=std, batch_size=batch_size)
+    _, pooled = extract_pooled_features_onnx(
+        onnx_path,
+        imgs,
+        mean=mean,
+        std=std,
+        batch_size=batch_size,
+        label=dataset_name,
+        log_every_batches=log_every_batches,
+    )
+
+    if cache_features and len(valid_ids) == len(ids_arr):
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_npz = cache_file.parent / f".tmp_{os.getpid()}_{cache_file.name}"
+        np.savez_compressed(tmp_npz, pooled=pooled.astype(np.float32), image_ids=ids_arr)
+        os.replace(tmp_npz, cache_file)
+        print(f"  [feat-cache] Saved pooled features to {cache_file}", flush=True)
+
     return pooled
 
 
@@ -549,6 +652,8 @@ def generate_non_retinal_markdown(
     baseline_fundus_rows: Optional[list[dict[str, Any]]] = None,
     was_relaxed: bool = False,
     feature_ood: Optional[FeatureOODDetector] = None,
+    max_eval_per_split: Optional[int] = None,
+    eval_seed: int = 42,
 ) -> str:
     """Format TC-04 report markdown covering (a) fundus FRRs, (b) non-retinal rejection, and (c) bound provenance."""
     n_tot = len(records)
@@ -567,7 +672,14 @@ def generate_non_retinal_markdown(
         "- Quality Gate, operating threshold, and Platt calibration parameters are completely unchanged.",
         "",
         "## (a) Real Fundus False-Reject Rate (`Not a retinal image`)",
-        f"- Fitted strictly on `eyepacs_val` (`N={val_n:,}`).",
+        f"- Fitted strictly on **all** `eyepacs_val` images (`N={val_n:,}`).",
+        *(
+            [
+                f"- **Evaluation subsample (`--max-eval-per-split {max_eval_per_split}`):** evaluation splits with `> {max_eval_per_split:,}` images use a fixed-seed (`seed={eval_seed}`) stratified subsample of `N={max_eval_per_split:,}`; all Wilson 95% CIs are computed on each split's evaluated `N`."
+            ]
+            if max_eval_per_split is not None
+            else []
+        ),
     ]
 
     if fundus_rows:
@@ -670,10 +782,13 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     df_val_q = build_val_metrics_dataframe(report_dir, cfg)
     dataset_dfs: dict[str, pd.DataFrame] = {"eyepacs_val": df_val_q}
+    eval_indices_map: dict[str, Optional[np.ndarray]] = {"eyepacs_val": None}
     for ds_name, split_csv in FUNDUS_DATASETS[1:]:
         df_ds = load_dataset_metrics_dataframe(ds_name, split_csv, report_dir, cfg)
         if df_ds is not None and len(df_ds) > 0:
-            dataset_dfs[ds_name] = df_ds
+            sub_idx = stratified_subsample_indices(df_ds, args.max_eval_per_split, seed=args.seed)
+            eval_indices_map[ds_name] = sub_idx if len(sub_idx) < len(df_ds) else None
+            dataset_dfs[ds_name] = df_ds.iloc[sub_idx].reset_index(drop=True)
 
     gate_file = report_dir / "quality" / "quality_gate.json"
     if gate_file.exists():
@@ -706,7 +821,14 @@ def main(argv: Optional[list[str]] = None) -> None:
     feature_ood: Optional[FeatureOODDetector] = None
     if onnx_path is not None:
         val_pooled = extract_split_pooled_features_onnx(
-            onnx_path, "eyepacs_val", "eyepacs_val.csv", report_dir, cfg
+            onnx_path,
+            "eyepacs_val",
+            "eyepacs_val.csv",
+            report_dir,
+            cfg,
+            indices=None,  # ALWAYS use all of eyepacs_val for fitting FeatureOODDetector
+            cache_features=bool(args.cache_features),
+            log_every_batches=int(args.log_every_batches),
         )
         if val_pooled is not None and len(val_pooled) >= 2:
             feature_ood = FeatureOODDetector(
@@ -722,8 +844,19 @@ def main(argv: Optional[list[str]] = None) -> None:
             for row_rec in fundus_rows:
                 ds_name = row_rec["dataset"]
                 split_csv = dict(FUNDUS_DATASETS).get(ds_name, f"{ds_name}.csv")
-                pooled = val_pooled if ds_name == "eyepacs_val" else extract_split_pooled_features_onnx(
-                    onnx_path, ds_name, split_csv, report_dir, cfg
+                pooled = (
+                    val_pooled
+                    if ds_name == "eyepacs_val"
+                    else extract_split_pooled_features_onnx(
+                        onnx_path,
+                        ds_name,
+                        split_csv,
+                        report_dir,
+                        cfg,
+                        indices=eval_indices_map.get(ds_name),
+                        cache_features=bool(args.cache_features),
+                        log_every_batches=int(args.log_every_batches),
+                    )
                 )
                 if pooled is not None and len(pooled) == len(dataset_dfs[ds_name]):
                     s2_rej_mask = feature_ood.predict(pooled)
@@ -800,6 +933,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         baseline_fundus_rows=baseline_rows,
         was_relaxed=was_relaxed,
         feature_ood=feature_ood,
+        max_eval_per_split=args.max_eval_per_split,
+        eval_seed=int(args.seed),
     )
     out_md = report_dir / "non_retinal_check.md"
     tmp_md = report_dir / f".tmp_{os.getpid()}_{out_md.name}"
