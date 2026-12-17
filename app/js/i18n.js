@@ -65,6 +65,9 @@
         "Screening aid only — not a medical device and not a medical diagnosis. Always consult a qualified eye-care clinician.",
       offlineBadge: "Offline-capable PWA",
       splashSkip: "Tap anywhere to skip",
+      errorTitle: "Unable to process image",
+      errorProcessing: "Processing failed",
+      errorNotReady: "Offline AI model is still loading. Please wait a moment and try again.",
     },
     ur: {
       dir: "rtl",
@@ -117,6 +120,9 @@
         "یہ صرف اسکریننگ میں مدد کے لیے ہے — یہ کوئی طبی آلہ یا حتمی تشخیص نہیں ہے۔ ہمیشہ مستند ڈاکٹر سے مشورہ کریں۔",
       offlineBadge: "آف لائن دستیاب",
       splashSkip: "جاری رکھنے کے لیے کہیں بھی ٹیپ کریں",
+      errorTitle: "تصویر پر عمل نہیں ہو سکا",
+      errorProcessing: "پروسیسنگ میں خرابی",
+      errorNotReady: "آف لائن اے آئی ماڈل ابھی لوڈ ہو رہا ہے۔ براہِ کرم تھوڑا انتظار کریں اور دوبارہ کوشش کریں۔",
     },
   };
 
