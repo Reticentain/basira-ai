@@ -15,6 +15,9 @@
 (function () {
   "use strict";
 
+  const ANDROID_APK_URL =
+    "https://github.com/centralmycee-code/basira-ai/releases/download/apk-latest/basira-ai.apk";
+
   const state = {
     lang: "en",
     cv: null,
@@ -38,6 +41,13 @@
     return Boolean(standaloneMedia || window.navigator.standalone === true || window.Capacitor);
   }
 
+  function isIosDevice() {
+    const ua = navigator.userAgent || "";
+    const iOSUA = /iPad|iPhone|iPod/.test(ua);
+    const iPadOS = navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+    return iOSUA || iPadOS;
+  }
+
   function updateInstallVisibility() {
     const installed = isStandaloneInstalled();
     const btnInst = el("openInstallFromInstBtn");
@@ -46,6 +56,12 @@
     if (btnInst) btnInst.classList.toggle("hidden", installed);
     if (btnHome) btnHome.classList.toggle("hidden", installed);
     if (installed && card) card.classList.add("hidden");
+
+    const apkBlock = el("installApkBlock");
+    if (apkBlock) {
+      const hideApk = Boolean(window.Capacitor) || isIosDevice();
+      apkBlock.classList.toggle("hidden", hideApk);
+    }
 
     const promptBtn = el("androidInstallBtn");
     if (promptBtn) {
@@ -194,6 +210,12 @@
       el("installTitle").textContent = s.installTitle;
       el("installOfflineNote").textContent = s.installOfflineNote;
       el("androidInstallBtn").textContent = s.installButton;
+      if (el("installApkTitle")) el("installApkTitle").textContent = s.installApkTitle;
+      if (el("androidApkBtn")) {
+        el("androidApkBtn").textContent = s.installApkButton;
+        el("androidApkBtn").href = ANDROID_APK_URL;
+      }
+      if (el("installApkNote")) el("installApkNote").textContent = s.installApkNote;
       el("installAndroidTitle").textContent = s.installAndroidTitle;
       el("installIphoneTitle").textContent = s.installIphoneTitle;
       el("installCloseBtn").textContent = s.installClose;
@@ -210,6 +232,7 @@
           ol.appendChild(li);
         }
       };
+      fillSteps("installApkSteps", s.installApkSteps);
       fillSteps("installAndroidSteps", s.installAndroidSteps);
       fillSteps("installIphoneSteps", s.installIphoneSteps);
       updateInstallVisibility();

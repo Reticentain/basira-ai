@@ -705,6 +705,10 @@ input[type="file"].hidden-input {
   margin-bottom: 14px;
 }
 
+.install-apk-btn {
+  text-decoration: none;
+}
+
 .link-btn {
   min-height: 48px;
   background: transparent;

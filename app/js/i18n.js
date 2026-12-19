@@ -92,6 +92,14 @@
       installTitle: "Install on your phone",
       installOfflineNote: "First load needs internet; after that, the app works completely offline.",
       installButton: "Install",
+      installApkTitle: "Android app (APK)",
+      installApkButton: "Download Android app (APK)",
+      installApkNote: "About 30–40 MB. Works completely offline after install.",
+      installApkSteps: [
+        "Download the APK file.",
+        'If Android warns, tap "Install anyway" and allow "Install unknown apps" for your browser once.',
+        "Tap Install, then open Basira AI.",
+      ],
       installAndroidTitle: "Android (Chrome)",
       installAndroidSteps: [
         "Open this page in Chrome.",
@@ -184,6 +192,14 @@
       installTitle: "فون پر انسٹال کریں",
       installOfflineNote: "پہلی بار لوڈ کرنے کے لیے انٹرنیٹ درکار ہے؛ اس کے بعد ایپ مکمل طور پر آف لائن کام کرتی ہے۔",
       installButton: "انسٹال کریں",
+      installApkTitle: "اینڈرائیڈ ایپ (APK)",
+      installApkButton: "اینڈرائیڈ ایپ (APK) ڈاؤن لوڈ کریں",
+      installApkNote: "تقریباً 30–40 MB فائل۔ انسٹال ہونے کے بعد مکمل طور پر آف لائن کام کرتی ہے۔",
+      installApkSteps: [
+        "APK فائل ڈاؤن لوڈ کریں۔",
+        'اگر اینڈرائیڈ وارننگ دے تو "Install anyway" پر ٹیپ کریں اور ایک بار اپنے براؤزر کو "Install unknown apps" کی اجازت دیں۔',
+        "انسٹال پر ٹیپ کریں اور پھر بصیرہ اے آئی کھولیں۔",
+      ],
       installAndroidTitle: "اینڈرائیڈ (Chrome)",
       installAndroidSteps: [
         "یہ صفحہ Chrome میں کھولیں۔",

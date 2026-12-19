@@ -132,10 +132,15 @@ function runOfflineAssetsAndUITests(cv) {
     assert.ok(fs.existsSync(full), `Missing offline PWA asset: app/${rel}`);
   }
 
-  // Ensure no CDN URLs in HTML/CSS/JS
+  // Ensure no CDN URLs in HTML/CSS/JS (allow only the optional APK release download URL)
+  const allowedExternal = new Set([
+    "https://github.com/centralmycee-code/basira-ai/releases/download/apk-latest/basira-ai.apk",
+  ]);
   for (const f of ["index.html", "styles.css", "sw.js", "js/app.js"]) {
     const txt = fs.readFileSync(path.join(APP_DIR, f), "utf8");
-    assert.ok(!/https?:\/\//i.test(txt), `External CDN/HTTP URL found in app/${f}`);
+    const matches = txt.match(/https?:\/\/[^\s"'`<>]+/gi) || [];
+    const disallowed = matches.filter((u) => !allowedExternal.has(u));
+    assert.equal(disallowed.length, 0, `External CDN/HTTP URL found in app/${f}: ${disallowed.join(", ")}`);
   }
 
   // Verify input capture, i18n EN/UR RTL, and mandatory disclaimer
