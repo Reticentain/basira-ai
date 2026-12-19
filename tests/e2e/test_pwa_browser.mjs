@@ -283,6 +283,22 @@ im.save(sys.argv[1], format="JPEG", quality=85, exif=exif.tobytes())
     await page.screenshot({ path: path.join(SHOT_DIR, "home_ur.png") });
     await page.click("#langToggle");
 
+    // 1b. Open "Install on your phone" card from upload screen (EN + UR)
+    await page.click("#openInstallFromHomeBtn");
+    await page.waitForFunction(
+      () => !document.getElementById("installCard").classList.contains("hidden"),
+      { timeout: 10000 }
+    );
+    await page.screenshot({ path: path.join(SHOT_DIR, "install_en.png") });
+    await page.click("#langToggle");
+    await page.screenshot({ path: path.join(SHOT_DIR, "install_ur.png") });
+    await page.click("#langToggle");
+    await page.click("#installCloseBtn");
+    await page.waitForFunction(
+      () => !document.getElementById("uploadFlow").classList.contains("hidden"),
+      { timeout: 10000 }
+    );
+
     // Wait for Service Worker precache
     await page.evaluate(async () => {
       if ("serviceWorker" in navigator) {

@@ -1,5 +1,5 @@
 /* Basira AI Offline PWA — Service Worker */
-const CACHE_NAME = "basira-pwa-v6";
+const CACHE_NAME = "basira-pwa-v8";
 
 const CORE_ASSETS = [
   "./",

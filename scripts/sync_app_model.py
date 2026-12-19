@@ -112,6 +112,16 @@ def validate_model_card_for_app(
         if f_ood.get(k) is None or (isinstance(f_ood.get(k), list) and len(f_ood[k]) == 0):
             raise RuntimeError(f"model_card.json missing retinal_check.feature_ood.{k}")
 
+    f_probe = card.get("feature_probe") or rc.get("feature_probe")
+    if f_probe is not None:
+        if not f_probe.get("is_fitted"):
+            raise RuntimeError(
+                "model_card.json has unfitted feature_probe. Run scripts/train_feature_probe.py and scripts/export_onnx.py --refresh-card first."
+            )
+        for k in ("weights", "bias", "threshold"):
+            if f_probe.get(k) is None or (isinstance(f_probe.get(k), list) and len(f_probe[k]) == 0):
+                raise RuntimeError(f"model_card.json missing feature_probe.{k}")
+
     model_sec = card.get("model") or {}
     rec_var = model_sec.get("recommended_variant")
     rec_file = model_sec.get("recommended_file")

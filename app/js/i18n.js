@@ -54,6 +54,7 @@
       reasonCornerBlack: "Corners are not masked/dark like a fundus disc",
       reasonDark: "Image is too dark / blank",
       reasonFeatureOod: "Image features do not match a retinal fundus photograph",
+      reasonFeatureProbe: "Supervised retinal feature check failed",
       latencySummary: "Timing details",
       latencyTotal: "Total",
       latencyPreprocess: "Preprocessing",
@@ -87,6 +88,23 @@
       instLimitsBody:
         "Not validated on photos taken with phone cameras. Accuracy is lower on poor-quality images. The optional heat map is a coarse hint and not a lesion locator.",
       instContinue: "Continue",
+      installLink: "Install on your phone",
+      installTitle: "Install on your phone",
+      installOfflineNote: "First load needs internet; after that, the app works completely offline.",
+      installButton: "Install",
+      installAndroidTitle: "Android (Chrome)",
+      installAndroidSteps: [
+        "Open this page in Chrome.",
+        "Tap the menu icon (⋮) in the top right.",
+        'Tap "Install app" (or "Add to Home screen").',
+      ],
+      installIphoneTitle: "iPhone (Safari)",
+      installIphoneSteps: [
+        "Open this page in Safari.",
+        "Tap the Share button at the bottom.",
+        'Tap "Add to Home Screen".',
+      ],
+      installClose: "Back",
     },
     ur: {
       dir: "rtl",
@@ -128,6 +146,7 @@
       reasonCornerBlack: "کونے فنڈس تصویر کی طرح سیاہ نہیں ہیں",
       reasonDark: "تصویر بہت تاریک یا خالی ہے",
       reasonFeatureOod: "تصویر کی خصوصیات ریٹینا فنڈس سے مطابقت نہیں رکھتیں",
+      reasonFeatureProbe: "ریٹینا کی خصوصیات کی جانچ ناکام رہی",
       latencySummary: "وقت کی تفصیل",
       latencyTotal: "کل وقت",
       latencyPreprocess: "پری پروسیسنگ",
@@ -161,6 +180,23 @@
       instLimitsBody:
         "فون کیمرے سے لی گئی تصاویر پر اس کی توثیق نہیں ہوئی۔ خراب معیار کی تصاویر پر درستگی کم ہو جاتی ہے۔ اختیاری ہیٹ میپ صرف ایک عمومی اشارہ ہے، زخم کی درست جگہ بتانے والا آلہ نہیں۔",
       instContinue: "جاری رکھیں",
+      installLink: "فون پر انسٹال کریں",
+      installTitle: "فون پر انسٹال کریں",
+      installOfflineNote: "پہلی بار لوڈ کرنے کے لیے انٹرنیٹ درکار ہے؛ اس کے بعد ایپ مکمل طور پر آف لائن کام کرتی ہے۔",
+      installButton: "انسٹال کریں",
+      installAndroidTitle: "اینڈرائیڈ (Chrome)",
+      installAndroidSteps: [
+        "یہ صفحہ Chrome میں کھولیں۔",
+        "اوپر دائیں کونے میں مینو (⋮) پر ٹیپ کریں۔",
+        '"Install app" (یا "Add to Home screen") پر ٹیپ کریں۔',
+      ],
+      installIphoneTitle: "آئی فون (Safari)",
+      installIphoneSteps: [
+        "یہ صفحہ Safari میں کھولیں۔",
+        "نیچے Share بٹن پر ٹیپ کریں۔",
+        '"Add to Home Screen" پر ٹیپ کریں۔',
+      ],
+      installClose: "واپس",
     },
   };
 

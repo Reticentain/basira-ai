@@ -688,6 +688,21 @@ input[type="file"].hidden-input {
   margin-top: 10px;
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.install-note {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  background: var(--surface-alt);
+  border-inline-start: 4px solid var(--coral);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.install-prompt-btn {
+  margin-bottom: 14px;
 }
 
 .link-btn {
