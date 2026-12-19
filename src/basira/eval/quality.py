@@ -652,7 +652,7 @@ class FeatureOODDetector:
             raise RuntimeError("FeatureOODDetector must be fitted on eyepacs_val before scoring.")
 
         x = np.asarray(pooled_features, dtype=np.float64)
-        single = x.ndim == 1
+        single = x.ndim == 1 or x.ndim == 3
         if x.ndim == 3 or x.ndim == 4:
             x = global_avg_pool_features(x)
         if x.ndim == 1:
@@ -667,7 +667,7 @@ class FeatureOODDetector:
 
     def check_single(self, features: np.ndarray) -> dict[str, Any]:
         """Evaluate Stage-2 OOD check on a single `(C, H, W)` or `(C,)` feature array."""
-        dist = float(self.score(features))
+        dist = float(np.asarray(self.score(features)).reshape(-1)[0])
         rejected = bool(dist > self.threshold)
         return {
             "is_retinal": not rejected,
@@ -829,7 +829,7 @@ class FundusFeatureProbe:
 
     def check_single(self, features: np.ndarray) -> dict[str, Any]:
         """Evaluate supervised probe on a single (C, H, W) or (C,) feature array."""
-        prob = float(self.predict_proba(features))
+        prob = float(np.asarray(self.predict_proba(features)).reshape(-1)[0])
         rejected = bool(prob < self.threshold)
         return {
             "is_retinal": not rejected,
