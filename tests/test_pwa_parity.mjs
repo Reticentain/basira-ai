@@ -152,7 +152,23 @@ function runOfflineAssetsAndUITests(cv) {
   assert.ok(BasiraI18n.STRINGS.ur.retakeTitle.length > 0);
   assert.equal(BasiraI18n.STRINGS.en.notRetinalTitle, "Not a retinal image");
   assert.ok(BasiraI18n.STRINGS.ur.notRetinalTitle.length > 0);
+  assert.ok(BasiraI18n.STRINGS.en.retinalWarnBody.includes("doesn't look like a retinal fundus photograph"));
+  assert.ok(BasiraI18n.STRINGS.ur.retinalWarnBody.length > 0);
+  assert.equal(BasiraI18n.STRINGS.en.showAnywayBtn, "Show result anyway");
+  assert.ok(BasiraI18n.STRINGS.ur.showAnywayBtn.length > 0);
+  assert.equal(BasiraI18n.STRINGS.en.unverifiedBadge, "Unverified input");
+  assert.ok(BasiraI18n.STRINGS.ur.unverifiedBadge.length > 0);
+  assert.ok(BasiraI18n.STRINGS.en.uploadFundusNote.includes("Use only retinal fundus photographs"));
+  assert.ok(BasiraI18n.STRINGS.ur.uploadFundusNote.length > 0);
+  assert.ok(html.includes('id="uploadFundusNote"'), "Missing upload fundus note element");
+  assert.ok(html.includes('id="retinalWarnBox"'), "Missing retinalWarnBox element");
+  assert.ok(html.includes('id="showAnywayBtn"'), "Missing showAnywayBtn element");
+  assert.ok(html.includes('id="unverifiedBadge"'), "Missing unverifiedBadge element");
   assert.ok(html.includes('id="latencyDetails"'), "Missing collapsible latency details element");
+
+  const card = JSON.parse(fs.readFileSync(path.join(APP_DIR, "model/model_card.json"), "utf8"));
+  assert.ok(["block", "warn", "off"].includes(card.retinal_check_mode), `Invalid retinal_check_mode: ${card.retinal_check_mode}`);
+  assert.equal(card.retinal_check_mode, "warn");
 
   // 2. Test JS Stage-1 preprocessing + normalization + Quality Gate on 20 synthetic images
   const size = 256;

@@ -182,6 +182,7 @@
     },
     "rule": "Reject if composite_score < composite_score_threshold or noise_sigma > noise_sigma_threshold"
   },
+  "retinal_check_mode": "warn",
   "retinal_check": {
     "fitted_on": "eyepacs_val",
     "is_fitted": true,

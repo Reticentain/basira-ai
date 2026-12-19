@@ -90,6 +90,9 @@
 
     <div id="uploadFlow" class="hidden">
     <section class="card action-card">
+      <p id="uploadFundusNote" class="upload-fundus-note">
+        Use only retinal fundus photographs. Photos of objects, people or screens give meaningless results.
+      </p>
       <label id="captureLabel" class="capture-label" for="fileInput">
         Take Photo / Choose Image
       </label>
@@ -143,11 +146,31 @@
         <ul id="retakeReasons"></ul>
       </div>
 
+      <!-- Soft warning when retinal_check_mode == "warn" -->
+      <div id="retinalWarnBox" class="retinal-warn-box hidden" role="alert">
+        <div class="notice-head">
+          <svg class="state-icon" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+            <path d="M12 2 L22 20 L2 20 Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="miter" />
+            <line x1="12" y1="9" x2="12" y2="14" stroke="currentColor" stroke-width="2.2" />
+            <rect x="11" y="16" width="2" height="2" fill="currentColor" />
+          </svg>
+          <h2 id="retinalWarnTitle">Non-retinal image warning</h2>
+        </div>
+        <p id="retinalWarnBody">
+          This doesn't look like a retinal fundus photograph, so the result may be meaningless
+        </p>
+        <ul id="retinalWarnReasons"></ul>
+        <button id="showAnywayBtn" class="show-anyway-btn" type="button">
+          Show result anyway
+        </button>
+      </div>
+
       <!-- Passed RetinalCheck & Quality Gate: show icon + text block, risk score, and CAM toggle -->
       <div id="screeningBox" class="hidden">
         <div id="decisionPill" class="decision-pill">
           <svg id="decisionIcon" class="state-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"></svg>
           <span id="decisionText"></span>
+          <span id="unverifiedBadge" class="unverified-badge hidden">Unverified input</span>
         </div>
         <div class="risk-row">
           <span id="riskLabel">Referable DR Risk</span>

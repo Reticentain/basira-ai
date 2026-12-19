@@ -33,6 +33,13 @@
       notRetinalTitle: "Not a retinal image",
       notRetinalBody:
         "This image does not appear to be a retinal fundus photograph. No screening result can be shown.",
+      retinalWarnTitle: "Non-retinal image warning",
+      retinalWarnBody:
+        "This doesn't look like a retinal fundus photograph, so the result may be meaningless",
+      showAnywayBtn: "Show result anyway",
+      unverifiedBadge: "Unverified input",
+      uploadFundusNote:
+        "Use only retinal fundus photographs. Photos of objects, people or screens give meaningless results.",
       resultRefer: "Refer",
       resultNoRefer: "No referral",
       riskLabel: "Referable DR Risk",
@@ -133,6 +140,13 @@
       notRetinalTitle: "یہ ریٹینا کی تصویر نہیں ہے",
       notRetinalBody:
         "یہ تصویر ریٹینا فنڈس فوٹو معلوم نہیں ہوتی، اس لیے اسکریننگ کا نتیجہ نہیں دکھایا جا سکتا۔",
+      retinalWarnTitle: "ریٹینا تصویر نہ ہونے کی تنبیہ",
+      retinalWarnBody:
+        "یہ آنکھ کے پردے (ریٹینا/فنڈس) کی تصویر معلوم نہیں ہوتی، اس لیے نتیجہ بے معنی ہو سکتا ہے",
+      showAnywayBtn: "پھر بھی نتیجہ دکھائیں",
+      unverifiedBadge: "غیر تصدیق شدہ تصویر",
+      uploadFundusNote:
+        "صرف آنکھ کے پردے (ریٹینا/فنڈس) کی تصاویر استعمال کریں۔ چیزوں، لوگوں یا اسکرین کی تصاویر کے نتائج بے معنی ہوتے ہیں۔",
       resultRefer: "ریفر کریں",
       resultNoRefer: "ریفرل کی ضرورت نہیں",
       riskLabel: "ریفر ایبل خطرہ",
