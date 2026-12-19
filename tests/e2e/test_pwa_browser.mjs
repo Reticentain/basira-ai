@@ -332,26 +332,37 @@ im.save(sys.argv[1], format="JPEG", quality=85, exif=exif.tobytes())
     await page.screenshot({ path: path.join(SHOT_DIR, "retake_ur.png") });
     await page.click("#langToggle");
 
-    // 4. Upload non-eye image -> "Not a retinal image" & no referral result
+    // 4. Upload non-eye image -> soft warning in warn mode + "Show result anyway" -> "Unverified input"
     await page.setInputFiles("#fileInput", tmpNonEyePng);
     await page.waitForFunction(
       () => {
-        const box = document.getElementById("retakeBox");
-        const title = document.getElementById("retakeTitle");
-        return box && !box.classList.contains("hidden") && title && title.textContent === "Not a retinal image";
+        const warn = document.getElementById("retinalWarnBox");
+        return warn && !warn.classList.contains("hidden");
       },
       { timeout: 60000 }
     );
-    const retakeTitle = await page.textContent("#retakeTitle");
+    const warnBody = await page.textContent("#retinalWarnBody");
     const screeningHidden = await page.evaluate(() =>
       document.getElementById("screeningBox").classList.contains("hidden")
     );
-    assert.equal(retakeTitle, "Not a retinal image");
+    assert.ok(warnBody.includes("doesn't look like a retinal fundus photograph"));
     assert.equal(screeningHidden, true);
     await page.screenshot({ path: path.join(SHOT_DIR, "not_retinal_en.png") });
     await page.click("#langToggle");
     await page.screenshot({ path: path.join(SHOT_DIR, "not_retinal_ur.png") });
     await page.click("#langToggle");
+
+    await page.click("#showAnywayBtn");
+    await page.waitForFunction(
+      () => !document.getElementById("screeningBox").classList.contains("hidden"),
+      { timeout: 60000 }
+    );
+    const unverifiedVisible = await page.evaluate(
+      () => !document.getElementById("unverifiedBadge").classList.contains("hidden")
+    );
+    const unverifiedText = await page.textContent("#unverifiedBadge");
+    assert.equal(unverifiedVisible, true);
+    assert.equal(unverifiedText, "Unverified input");
 
     // 4b. Upload 4000x3000 JPEG with EXIF Orientation=6 and assert result or error appears in < 10s
     const tLarge0 = Date.now();
@@ -386,10 +397,17 @@ im.save(sys.argv[1], format="JPEG", quality=85, exif=exif.tobytes())
     await page.waitForFunction(
       () => {
         const lbl = document.getElementById("captureLabel");
-        return lbl && !lbl.classList.contains("disabled");
+        const gal = document.getElementById("galleryLabel");
+        return lbl && !lbl.classList.contains("disabled") && gal && !gal.classList.contains("disabled");
       },
       { timeout: 60000 }
     );
+    const inputAttrs = await page.evaluate(() => ({
+      cameraCapture: document.getElementById("cameraInput")?.getAttribute("capture"),
+      galleryCapture: document.getElementById("fileInput")?.getAttribute("capture"),
+    }));
+    assert.equal(inputAttrs.cameraCapture, "environment");
+    assert.equal(inputAttrs.galleryCapture, null);
     await page.setInputFiles("#fileInput", tmpPng);
     await page.waitForFunction(
       () => !document.getElementById("resultSection").classList.contains("hidden"),

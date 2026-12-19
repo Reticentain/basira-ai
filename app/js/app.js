@@ -15,6 +15,9 @@
 (function () {
   "use strict";
 
+  const ANDROID_APK_URL =
+    "https://github.com/centralmycee-code/basira-ai/releases/download/apk-latest/basira-ai.apk";
+
   const state = {
     lang: "en",
     cv: null,
@@ -30,12 +33,21 @@
     splashSkipEnabled: false,
     deferredInstallPrompt: null,
     installReturnView: "instructions",
+    pendingWarnInference: null,
+    pendingWarnResult: null,
   };
 
   function isStandaloneInstalled() {
     const standaloneMedia =
       window.matchMedia && window.matchMedia("(display-mode: standalone)").matches;
     return Boolean(standaloneMedia || window.navigator.standalone === true || window.Capacitor);
+  }
+
+  function isIosDevice() {
+    const ua = navigator.userAgent || "";
+    const iOSUA = /iPad|iPhone|iPod/.test(ua);
+    const iPadOS = navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+    return iOSUA || iPadOS;
   }
 
   function updateInstallVisibility() {
@@ -46,6 +58,12 @@
     if (btnInst) btnInst.classList.toggle("hidden", installed);
     if (btnHome) btnHome.classList.toggle("hidden", installed);
     if (installed && card) card.classList.add("hidden");
+
+    const apkBlock = el("installApkBlock");
+    if (apkBlock) {
+      const hideApk = Boolean(window.Capacitor) || isIosDevice();
+      apkBlock.classList.toggle("hidden", hideApk);
+    }
 
     const promptBtn = el("androidInstallBtn");
     if (promptBtn) {
@@ -130,6 +148,13 @@
     if (card) card.classList.add("hidden");
   }
 
+  function setCaptureDisabled(disabled) {
+    const cap = el("captureLabel");
+    const gal = el("galleryLabel");
+    if (cap) cap.classList.toggle("disabled", Boolean(disabled));
+    if (gal) gal.classList.toggle("disabled", Boolean(disabled));
+  }
+
   function el(id) {
     return document.getElementById(id);
   }
@@ -149,6 +174,12 @@
     el("langToggle").textContent = s.toggleLabel;
     el("offlineBadge").textContent = s.offlineBadge;
     el("captureLabel").textContent = s.captureButton;
+    if (el("galleryLabel")) el("galleryLabel").textContent = s.galleryButton;
+    if (el("uploadFundusNote")) el("uploadFundusNote").textContent = s.uploadFundusNote;
+    if (el("retinalWarnTitle")) el("retinalWarnTitle").textContent = s.retinalWarnTitle;
+    if (el("retinalWarnBody")) el("retinalWarnBody").textContent = s.retinalWarnBody;
+    if (el("showAnywayBtn")) el("showAnywayBtn").textContent = s.showAnywayBtn;
+    if (el("unverifiedBadge")) el("unverifiedBadge").textContent = s.unverifiedBadge;
     el("customModelLabel").textContent = s.loadCustomModel;
     el("analyzingText").textContent = s.analyzing;
     el("retakeTitle").textContent = s.retakeTitle;
@@ -194,6 +225,12 @@
       el("installTitle").textContent = s.installTitle;
       el("installOfflineNote").textContent = s.installOfflineNote;
       el("androidInstallBtn").textContent = s.installButton;
+      if (el("installApkTitle")) el("installApkTitle").textContent = s.installApkTitle;
+      if (el("androidApkBtn")) {
+        el("androidApkBtn").textContent = s.installApkButton;
+        el("androidApkBtn").href = ANDROID_APK_URL;
+      }
+      if (el("installApkNote")) el("installApkNote").textContent = s.installApkNote;
       el("installAndroidTitle").textContent = s.installAndroidTitle;
       el("installIphoneTitle").textContent = s.installIphoneTitle;
       el("installCloseBtn").textContent = s.installClose;
@@ -210,6 +247,7 @@
           ol.appendChild(li);
         }
       };
+      fillSteps("installApkSteps", s.installApkSteps);
       fillSteps("installAndroidSteps", s.installAndroidSteps);
       fillSteps("installIphoneSteps", s.installIphoneSteps);
       updateInstallVisibility();
@@ -296,6 +334,24 @@
     return norm;
   }
 
+  function renderRetinalReasons(listEl, reasons, s) {
+    const retinalReasonMap = {
+      retina_fill_fraction: s.reasonFill,
+      mean_brightness: s.reasonDark,
+      rg_ratio: s.reasonColorRg,
+      rb_ratio: s.reasonColorRb,
+      corner_black_fraction: s.reasonCornerBlack,
+      feature_ood: s.reasonFeatureOod,
+      feature_probe: s.reasonFeatureProbe,
+    };
+    listEl.innerHTML = "";
+    for (const r of reasons || []) {
+      const li = document.createElement("li");
+      li.textContent = retinalReasonMap[r] || r;
+      listEl.appendChild(li);
+    }
+  }
+
   function renderResult(res) {
     state.lastResult = res;
     const s = window.BasiraI18n.STRINGS[state.lang];
@@ -305,29 +361,18 @@
     el("valBrightness").textContent = res.quality.metrics.mean_brightness.toFixed(1);
     el("valNoise").textContent = res.quality.metrics.noise_sigma.toFixed(2);
 
+    const warnBox = el("retinalWarnBox");
+
     if (res.nonRetinal) {
       el("retakeBox").classList.remove("hidden");
+      if (warnBox) warnBox.classList.add("hidden");
       el("screeningBox").classList.add("hidden");
       el("retakeTitle").textContent = s.notRetinalTitle;
       el("retakeBody").textContent = s.notRetinalBody;
-      const retinalReasonMap = {
-        retina_fill_fraction: s.reasonFill,
-        mean_brightness: s.reasonDark,
-        rg_ratio: s.reasonColorRg,
-        rb_ratio: s.reasonColorRb,
-        corner_black_fraction: s.reasonCornerBlack,
-        feature_ood: s.reasonFeatureOod,
-        feature_probe: s.reasonFeatureProbe,
-      };
-      const list = el("retakeReasons");
-      list.innerHTML = "";
-      for (const r of res.retinalCheck.reasons) {
-        const li = document.createElement("li");
-        li.textContent = retinalReasonMap[r] || r;
-        list.appendChild(li);
-      }
+      renderRetinalReasons(el("retakeReasons"), res.retinalCheck?.reasons, s);
     } else if (res.quality.rejected) {
       el("retakeBox").classList.remove("hidden");
+      if (warnBox) warnBox.classList.add("hidden");
       el("screeningBox").classList.add("hidden");
       el("retakeTitle").textContent = s.retakeTitle;
       el("retakeBody").textContent = s.retakeBody;
@@ -346,13 +391,27 @@
         li.textContent = reasonMap[r] || r;
         list.appendChild(li);
       }
+    } else if (res.retinalWarn && warnBox) {
+      el("retakeBox").classList.add("hidden");
+      warnBox.classList.remove("hidden");
+      el("screeningBox").classList.add("hidden");
+      el("retinalWarnTitle").textContent = s.retinalWarnTitle;
+      el("retinalWarnBody").textContent = s.retinalWarnBody;
+      el("showAnywayBtn").textContent = s.showAnywayBtn;
+      renderRetinalReasons(el("retinalWarnReasons"), res.retinalCheck?.reasons, s);
     } else {
       el("retakeBox").classList.add("hidden");
+      if (warnBox) warnBox.classList.add("hidden");
       el("screeningBox").classList.remove("hidden");
 
       const pill = el("decisionPill");
       el("decisionText").textContent = res.refer ? s.resultRefer : s.resultNoRefer;
       pill.className = "decision-pill " + (res.refer ? "refer" : "no-refer");
+      const unverifiedEl = el("unverifiedBadge");
+      if (unverifiedEl) {
+        unverifiedEl.textContent = s.unverifiedBadge;
+        unverifiedEl.classList.toggle("hidden", !res.unverifiedInput);
+      }
       const decIcon = el("decisionIcon");
       if (decIcon) {
         decIcon.innerHTML = res.refer
@@ -420,6 +479,48 @@
     return { data: new Uint8Array(imgData.data.buffer), width: imgData.width, height: imgData.height };
   }
 
+  function getRetinalCheckMode(card) {
+    const raw = String(card?.retinal_check_mode || card?.retinal_check?.mode || "warn").toLowerCase();
+    return raw === "block" || raw === "warn" || raw === "off" ? raw : "warn";
+  }
+
+  async function runModelInference(rgbPreprocessed, size, card) {
+    const tInfStart = performance.now();
+    const tensorData = window.BasiraPreprocess.toTensorAndNormalize(
+      rgbPreprocessed,
+      size,
+      card.input.mean,
+      card.input.std
+    );
+    const inputName = state.session.inputNames[0];
+    const ortTensor = new window.ort.Tensor("float32", tensorData, [1, 3, size, size]);
+    const outputs = await state.session.run({ [inputName]: ortTensor });
+
+    const logitName = state.session.outputNames[0];
+    const rawLogit = Number(outputs[logitName].data[0]);
+
+    if (state.session.outputNames.length >= 2) {
+      const featOut = outputs[state.session.outputNames[1]];
+      state.lastFeatures = Float32Array.from(featOut.data);
+      state.lastFeatureShape = featOut.dims;
+    } else {
+      state.lastFeatures = null;
+      state.lastFeatureShape = null;
+    }
+
+    const cal = card.calibration || { slope: 1.0, intercept: 0.0, operating_threshold: 0.2785 };
+    const riskProb = sigmoid(cal.slope * rawLogit + cal.intercept);
+    const threshold = Number(cal.operating_threshold);
+    const refer = riskProb >= threshold;
+    return {
+      rawLogit,
+      riskProb,
+      threshold,
+      refer,
+      inferenceMs: performance.now() - tInfStart,
+    };
+  }
+
   async function processFile(file) {
     if (!file) return;
     const s = window.BasiraI18n.STRINGS[state.lang];
@@ -429,6 +530,8 @@
     }
 
     hideErrorBanner();
+    state.pendingWarnInference = null;
+    state.pendingWarnResult = null;
     el("loadingCard").classList.remove("hidden");
     el("resultSection").classList.add("hidden");
     el("camToggle").checked = false;
@@ -469,15 +572,16 @@
         size,
         true
       );
-      const retinalCheck = window.BasiraQualityGate.evaluateRetinalCheck(
-        qMetrics,
-        card.retinal_check
-      );
+      const retinalMode = getRetinalCheckMode(card);
+      const retinalCheck =
+        retinalMode === "off"
+          ? { rejected: false, reasons: [] }
+          : window.BasiraQualityGate.evaluateRetinalCheck(qMetrics, card.retinal_check);
       const qGate = window.BasiraQualityGate.evaluateQualityGate(qMetrics, card.quality_gate);
       const tGateEnd = performance.now();
       const qualityGateMs = tGateEnd - tGateStart;
 
-      if (retinalCheck.rejected) {
+      if (retinalMode === "block" && retinalCheck.rejected) {
         state.lastFeatures = null;
         state.lastFeatureShape = null;
         const timing = {
@@ -517,80 +621,114 @@
         return;
       }
 
-      // Stage 2: Normalize to NCHW float32 tensor & run inference
-      const tInfStart = performance.now();
-      const tensorData = window.BasiraPreprocess.toTensorAndNormalize(
-        rgbPreprocessed,
-        size,
-        card.input.mean,
-        card.input.std
-      );
-      const inputName = state.session.inputNames[0];
-      const ortTensor = new window.ort.Tensor("float32", tensorData, [1, 3, size, size]);
-      const outputs = await state.session.run({ [inputName]: ortTensor });
-
-      const logitName = state.session.outputNames[0];
-      const rawLogit = Number(outputs[logitName].data[0]);
-
-      if (state.session.outputNames.length >= 2) {
-        const featOut = outputs[state.session.outputNames[1]];
-        state.lastFeatures = Float32Array.from(featOut.data);
-        state.lastFeatureShape = featOut.dims;
-      } else {
+      if (retinalMode === "warn" && retinalCheck.rejected) {
         state.lastFeatures = null;
         state.lastFeatureShape = null;
-      }
-
-      // Stage-2 Retinal Checks: Mahalanobis FeatureOOD + supervised FeatureProbe on pooled last_features
-      const oodRes = window.BasiraQualityGate.evaluateFeatureOOD(
-        state.lastFeatures,
-        state.lastFeatureShape,
-        card.retinal_check?.feature_ood
-      );
-      const probeRes = window.BasiraQualityGate.evaluateFeatureProbe(
-        state.lastFeatures,
-        state.lastFeatureShape,
-        card.feature_probe || card.retinal_check?.feature_probe
-      );
-      const tInfEnd = performance.now();
-
-      if (oodRes.rejected || probeRes.rejected) {
-        state.lastFeatures = null;
-        state.lastFeatureShape = null;
-        const combinedReasons = [
-          ...(oodRes.reasons || []),
-          ...(probeRes.reasons || []),
-        ];
         const timing = {
           preprocessMs,
           qualityGateMs,
-          inferenceMs: tInfEnd - tInfStart,
+          inferenceMs: 0,
           totalMs: performance.now() - tStart,
+        };
+        state.pendingWarnInference = {
+          rgbPreprocessed,
+          size,
+          card,
+          qGate,
+          retinalCheck,
+          preprocessMs,
+          qualityGateMs,
         };
         console.log("[Basira Latency]", timing);
         renderResult({
           quality: qGate,
-          retinalCheck: {
-            rejected: true,
-            message: "Not a retinal image",
-            reasons: combinedReasons,
-          },
-          nonRetinal: true,
-          rejected: true,
+          retinalCheck,
+          retinalWarn: true,
+          nonRetinal: false,
+          rejected: false,
           timing,
         });
         return;
       }
 
-      const cal = card.calibration || { slope: 1.0, intercept: 0.0, operating_threshold: 0.2785 };
-      const riskProb = sigmoid(cal.slope * rawLogit + cal.intercept);
-      const threshold = Number(cal.operating_threshold);
-      const refer = riskProb >= threshold;
+      // Stage 2: Normalize to NCHW float32 tensor & run inference
+      const inf = await runModelInference(rgbPreprocessed, size, card);
+
+      // Stage-2 Retinal Checks: Mahalanobis FeatureOOD + supervised FeatureProbe on pooled last_features
+      if (retinalMode !== "off") {
+        const oodRes = window.BasiraQualityGate.evaluateFeatureOOD(
+          state.lastFeatures,
+          state.lastFeatureShape,
+          card.retinal_check?.feature_ood
+        );
+        const probeRes = window.BasiraQualityGate.evaluateFeatureProbe(
+          state.lastFeatures,
+          state.lastFeatureShape,
+          card.feature_probe || card.retinal_check?.feature_probe
+        );
+
+        if (oodRes.rejected || probeRes.rejected) {
+          const combinedReasons = [
+            ...(oodRes.reasons || []),
+            ...(probeRes.reasons || []),
+          ];
+          const timing = {
+            preprocessMs,
+            qualityGateMs,
+            inferenceMs: inf.inferenceMs,
+            totalMs: performance.now() - tStart,
+          };
+          console.log("[Basira Latency]", timing);
+
+          if (retinalMode === "block") {
+            state.lastFeatures = null;
+            state.lastFeatureShape = null;
+            renderResult({
+              quality: qGate,
+              retinalCheck: {
+                rejected: true,
+                message: "Not a retinal image",
+                reasons: combinedReasons,
+              },
+              nonRetinal: true,
+              rejected: true,
+              timing,
+            });
+            return;
+          }
+
+          const warnRetinal = {
+            rejected: true,
+            message: "Non-retinal image warning",
+            reasons: combinedReasons,
+          };
+          state.pendingWarnResult = {
+            quality: qGate,
+            retinalCheck: warnRetinal,
+            nonRetinal: false,
+            unverifiedInput: true,
+            rawLogit: inf.rawLogit,
+            riskProb: inf.riskProb,
+            threshold: inf.threshold,
+            refer: inf.refer,
+            timing,
+          };
+          renderResult({
+            quality: qGate,
+            retinalCheck: warnRetinal,
+            retinalWarn: true,
+            nonRetinal: false,
+            rejected: false,
+            timing,
+          });
+          return;
+        }
+      }
 
       const timing = {
         preprocessMs,
         qualityGateMs,
-        inferenceMs: tInfEnd - tInfStart,
+        inferenceMs: inf.inferenceMs,
         totalMs: performance.now() - tStart,
       };
       console.log("[Basira Latency]", timing);
@@ -599,10 +737,11 @@
         quality: qGate,
         retinalCheck,
         nonRetinal: false,
-        rawLogit,
-        riskProb,
-        threshold,
-        refer,
+        unverifiedInput: false,
+        rawLogit: inf.rawLogit,
+        riskProb: inf.riskProb,
+        threshold: inf.threshold,
+        refer: inf.refer,
         timing,
       });
     } catch (err) {
@@ -661,19 +800,65 @@
     });
     updateInstallVisibility();
 
-    el("captureLabel").addEventListener("click", (ev) => {
+    const onCaptureClick = (ev) => {
       if (!state.cv || !state.session || !state.modelCard) {
         ev.preventDefault();
         const s = window.BasiraI18n.STRINGS[state.lang];
         showErrorBanner(s.errorTitle, s.errorNotReady);
       }
-    });
+    };
+    el("captureLabel").addEventListener("click", onCaptureClick);
+    if (el("galleryLabel")) el("galleryLabel").addEventListener("click", onCaptureClick);
 
-    el("fileInput").addEventListener("change", (ev) => {
+    const onImageSelected = (ev) => {
       const f = ev.target.files && ev.target.files[0];
       if (f) processFile(f);
       ev.target.value = "";
-    });
+    };
+    if (el("cameraInput")) el("cameraInput").addEventListener("change", onImageSelected);
+    el("fileInput").addEventListener("change", onImageSelected);
+
+    if (el("showAnywayBtn")) {
+      el("showAnywayBtn").addEventListener("click", async () => {
+        if (state.pendingWarnResult) {
+          const res = state.pendingWarnResult;
+          state.pendingWarnResult = null;
+          renderResult(res);
+          return;
+        }
+        if (!state.pendingWarnInference) return;
+        const pending = state.pendingWarnInference;
+        state.pendingWarnInference = null;
+        el("loadingCard").classList.remove("hidden");
+        try {
+          const inf = await runModelInference(pending.rgbPreprocessed, pending.size, pending.card);
+          const timing = {
+            preprocessMs: pending.preprocessMs,
+            qualityGateMs: pending.qualityGateMs,
+            inferenceMs: inf.inferenceMs,
+            totalMs: pending.preprocessMs + pending.qualityGateMs + inf.inferenceMs,
+          };
+          console.log("[Basira Latency]", timing);
+          renderResult({
+            quality: pending.qGate,
+            retinalCheck: pending.retinalCheck,
+            nonRetinal: false,
+            unverifiedInput: true,
+            rawLogit: inf.rawLogit,
+            riskProb: inf.riskProb,
+            threshold: inf.threshold,
+            refer: inf.refer,
+            timing,
+          });
+        } catch (err) {
+          const s = window.BasiraI18n.STRINGS[state.lang];
+          console.error("[Basira] Inference error after warning override:", err);
+          showErrorBanner(s.errorTitle, `${s.errorProcessing}: ${err && err.message ? err.message : String(err)}`);
+        } finally {
+          el("loadingCard").classList.add("hidden");
+        }
+      });
+    }
 
     el("camToggle").addEventListener("change", (ev) => {
       if (!state.lastPreprocessedRgb || !state.modelCard) return;
@@ -696,17 +881,17 @@
         });
         state.sessionError = null;
         state.modelMissing = false;
-        el("captureLabel").classList.remove("disabled");
+        setCaptureDisabled(false);
       } catch (err) {
         console.error("[Basira] Failed to load custom ONNX model:", err);
         state.session = null;
         state.sessionError = err && err.message ? err.message : String(err);
-        el("captureLabel").classList.add("disabled");
+        setCaptureDisabled(true);
       }
       applyLanguage(state.lang);
     });
 
-    el("captureLabel").classList.add("disabled");
+    setCaptureDisabled(true);
     applyLanguage("en");
 
     // 1. Resolve vendored OpenCV.js
@@ -738,7 +923,7 @@
           });
           state.sessionError = null;
           state.modelMissing = false;
-          el("captureLabel").classList.remove("disabled");
+          setCaptureDisabled(false);
         } catch (sessErr) {
           console.error("[Basira] Failed to create ONNX session:", sessErr);
           state.session = null;

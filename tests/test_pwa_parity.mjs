@@ -132,22 +132,52 @@ function runOfflineAssetsAndUITests(cv) {
     assert.ok(fs.existsSync(full), `Missing offline PWA asset: app/${rel}`);
   }
 
-  // Ensure no CDN URLs in HTML/CSS/JS
+  // Ensure no CDN URLs in HTML/CSS/JS (allow only the optional APK release download URL)
+  const allowedExternal = new Set([
+    "https://github.com/centralmycee-code/basira-ai/releases/download/apk-latest/basira-ai.apk",
+  ]);
   for (const f of ["index.html", "styles.css", "sw.js", "js/app.js"]) {
     const txt = fs.readFileSync(path.join(APP_DIR, f), "utf8");
-    assert.ok(!/https?:\/\//i.test(txt), `External CDN/HTTP URL found in app/${f}`);
+    const matches = txt.match(/https?:\/\/[^\s"'`<>]+/gi) || [];
+    const disallowed = matches.filter((u) => !allowedExternal.has(u));
+    assert.equal(disallowed.length, 0, `External CDN/HTTP URL found in app/${f}: ${disallowed.join(", ")}`);
   }
 
   // Verify input capture, i18n EN/UR RTL, and mandatory disclaimer
   const html = fs.readFileSync(path.join(APP_DIR, "index.html"), "utf8");
-  assert.ok(html.includes('accept="image/*"') && html.includes("capture"), "Missing camera/gallery capture input");
+  assert.ok(html.includes('id="cameraInput"') && html.includes('capture="environment"'), "Missing camera input with capture=environment");
+  assert.ok(
+    /<input\b[^>]*id="fileInput"[^>]*accept="image\/\*"[^>]*>/i.test(html) &&
+      !/<input\b[^>]*id="fileInput"[^>]*capture/i.test(html),
+    "Gallery fileInput must accept image/* without capture attribute"
+  );
+  assert.equal(BasiraI18n.STRINGS.en.captureButton, "Take photo");
+  assert.equal(BasiraI18n.STRINGS.en.galleryButton, "Choose from gallery");
+  assert.ok(BasiraI18n.STRINGS.ur.captureButton.length > 0);
+  assert.ok(BasiraI18n.STRINGS.ur.galleryButton.length > 0);
   assert.equal(BasiraI18n.STRINGS.en.dir, "ltr");
   assert.equal(BasiraI18n.STRINGS.ur.dir, "rtl");
   assert.ok(BasiraI18n.STRINGS.en.disclaimerText.toLowerCase().includes("not a medical device"));
   assert.ok(BasiraI18n.STRINGS.ur.retakeTitle.length > 0);
   assert.equal(BasiraI18n.STRINGS.en.notRetinalTitle, "Not a retinal image");
   assert.ok(BasiraI18n.STRINGS.ur.notRetinalTitle.length > 0);
+  assert.ok(BasiraI18n.STRINGS.en.retinalWarnBody.includes("doesn't look like a retinal fundus photograph"));
+  assert.ok(BasiraI18n.STRINGS.ur.retinalWarnBody.length > 0);
+  assert.equal(BasiraI18n.STRINGS.en.showAnywayBtn, "Show result anyway");
+  assert.ok(BasiraI18n.STRINGS.ur.showAnywayBtn.length > 0);
+  assert.equal(BasiraI18n.STRINGS.en.unverifiedBadge, "Unverified input");
+  assert.ok(BasiraI18n.STRINGS.ur.unverifiedBadge.length > 0);
+  assert.ok(BasiraI18n.STRINGS.en.uploadFundusNote.includes("Use only retinal fundus photographs"));
+  assert.ok(BasiraI18n.STRINGS.ur.uploadFundusNote.length > 0);
+  assert.ok(html.includes('id="uploadFundusNote"'), "Missing upload fundus note element");
+  assert.ok(html.includes('id="retinalWarnBox"'), "Missing retinalWarnBox element");
+  assert.ok(html.includes('id="showAnywayBtn"'), "Missing showAnywayBtn element");
+  assert.ok(html.includes('id="unverifiedBadge"'), "Missing unverifiedBadge element");
   assert.ok(html.includes('id="latencyDetails"'), "Missing collapsible latency details element");
+
+  const card = JSON.parse(fs.readFileSync(path.join(APP_DIR, "model/model_card.json"), "utf8"));
+  assert.ok(["block", "warn", "off"].includes(card.retinal_check_mode), `Invalid retinal_check_mode: ${card.retinal_check_mode}`);
+  assert.equal(card.retinal_check_mode, "warn");
 
   // 2. Test JS Stage-1 preprocessing + normalization + Quality Gate on 20 synthetic images
   const size = 256;

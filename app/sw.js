@@ -1,5 +1,5 @@
 /* Basira AI Offline PWA — Service Worker */
-const CACHE_NAME = "basira-pwa-v9";
+const CACHE_NAME = "basira-pwa-v12";
 
 const CORE_ASSETS = [
   "./",
@@ -84,6 +84,7 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   const reqUrl = new URL(event.request.url);
+  if (reqUrl.origin !== self.location.origin || reqUrl.pathname.endsWith(".apk")) return;
 
   // Network-first for model_card.json, falling back to cache offline
   if (reqUrl.pathname.endsWith("/model/model_card.json")) {

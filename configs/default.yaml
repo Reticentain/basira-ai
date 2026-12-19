@@ -122,6 +122,7 @@ evaluation:
   # Bootstrap resamples by PATIENT when patient IDs exist (EyePACS),
   # because both eyes of one person are correlated.
   calibration_bins: 10
+  retinal_check_mode: "warn"    # "block", "warn", or "off"
 
 # ── Compression targets (from project report — not measured yet) ──────────────
 compression:

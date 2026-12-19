@@ -97,6 +97,11 @@ def validate_model_card_for_app(
         )
 
     rc = card.get("retinal_check") or {}
+    rc_mode = card.get("retinal_check_mode", "warn")
+    if rc_mode not in ("block", "warn", "off"):
+        raise RuntimeError(
+            f"model_card.json invalid retinal_check_mode={rc_mode!r}; expected 'block', 'warn', or 'off'."
+        )
     if not rc.get("is_fitted") or not rc.get("bounds"):
         raise RuntimeError(
             "model_card.json missing fitted retinal_check bounds. "

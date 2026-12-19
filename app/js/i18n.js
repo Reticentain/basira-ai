@@ -24,7 +24,8 @@
       statusReady: "Ready (Offline WASM)",
       statusNoModel: "Model file missing — copy model.onnx into app/model/ or load below.",
       statusSessionError: "Model failed to initialize",
-      captureButton: "Take Photo / Choose Image",
+      captureButton: "Take photo",
+      galleryButton: "Choose from gallery",
       loadCustomModel: "Load local .onnx file (optional)",
       analyzing: "Checking image quality & running inference...",
       retakeTitle: "Please retake the photo",
@@ -33,6 +34,13 @@
       notRetinalTitle: "Not a retinal image",
       notRetinalBody:
         "This image does not appear to be a retinal fundus photograph. No screening result can be shown.",
+      retinalWarnTitle: "Non-retinal image warning",
+      retinalWarnBody:
+        "This doesn't look like a retinal fundus photograph, so the result may be meaningless",
+      showAnywayBtn: "Show result anyway",
+      unverifiedBadge: "Unverified input",
+      uploadFundusNote:
+        "Use only retinal fundus photographs. Photos of objects, people or screens give meaningless results.",
       resultRefer: "Refer",
       resultNoRefer: "No referral",
       riskLabel: "Referable DR Risk",
@@ -92,6 +100,14 @@
       installTitle: "Install on your phone",
       installOfflineNote: "First load needs internet; after that, the app works completely offline.",
       installButton: "Install",
+      installApkTitle: "Android app (APK)",
+      installApkButton: "Download Android app (APK)",
+      installApkNote: "About 30–40 MB. Works completely offline after install.",
+      installApkSteps: [
+        "Download the APK file.",
+        'If Android warns, tap "Install anyway" and allow "Install unknown apps" for your browser once.',
+        "Tap Install, then open Basira AI.",
+      ],
       installAndroidTitle: "Android (Chrome)",
       installAndroidSteps: [
         "Open this page in Chrome.",
@@ -116,7 +132,8 @@
       statusReady: "تیار ہے (آف لائن)",
       statusNoModel: "ماڈل فائل موجود نہیں — app/model/model.onnx شامل کریں۔",
       statusSessionError: "ماڈل لوڈ کرنے میں خرابی",
-      captureButton: "تصویر کھینچیں یا منتخب کریں",
+      captureButton: "تصویر لیں",
+      galleryButton: "گیلری سے منتخب کریں",
       loadCustomModel: "مقامی .onnx فائل منتخب کریں (اختیاری)",
       analyzing: "تصویر کے معیار اور اسکریننگ کا تجزیہ جاری ہے...",
       retakeTitle: "براہِ کرم تصویر دوبارہ لیں",
@@ -125,6 +142,13 @@
       notRetinalTitle: "یہ ریٹینا کی تصویر نہیں ہے",
       notRetinalBody:
         "یہ تصویر ریٹینا فنڈس فوٹو معلوم نہیں ہوتی، اس لیے اسکریننگ کا نتیجہ نہیں دکھایا جا سکتا۔",
+      retinalWarnTitle: "ریٹینا تصویر نہ ہونے کی تنبیہ",
+      retinalWarnBody:
+        "یہ آنکھ کے پردے (ریٹینا/فنڈس) کی تصویر معلوم نہیں ہوتی، اس لیے نتیجہ بے معنی ہو سکتا ہے",
+      showAnywayBtn: "پھر بھی نتیجہ دکھائیں",
+      unverifiedBadge: "غیر تصدیق شدہ تصویر",
+      uploadFundusNote:
+        "صرف آنکھ کے پردے (ریٹینا/فنڈس) کی تصاویر استعمال کریں۔ چیزوں، لوگوں یا اسکرین کی تصاویر کے نتائج بے معنی ہوتے ہیں۔",
       resultRefer: "ریفر کریں",
       resultNoRefer: "ریفرل کی ضرورت نہیں",
       riskLabel: "ریفر ایبل خطرہ",
@@ -184,6 +208,14 @@
       installTitle: "فون پر انسٹال کریں",
       installOfflineNote: "پہلی بار لوڈ کرنے کے لیے انٹرنیٹ درکار ہے؛ اس کے بعد ایپ مکمل طور پر آف لائن کام کرتی ہے۔",
       installButton: "انسٹال کریں",
+      installApkTitle: "اینڈرائیڈ ایپ (APK)",
+      installApkButton: "اینڈرائیڈ ایپ (APK) ڈاؤن لوڈ کریں",
+      installApkNote: "تقریباً 30–40 MB فائل۔ انسٹال ہونے کے بعد مکمل طور پر آف لائن کام کرتی ہے۔",
+      installApkSteps: [
+        "APK فائل ڈاؤن لوڈ کریں۔",
+        'اگر اینڈرائیڈ وارننگ دے تو "Install anyway" پر ٹیپ کریں اور ایک بار اپنے براؤزر کو "Install unknown apps" کی اجازت دیں۔',
+        "انسٹال پر ٹیپ کریں اور پھر بصیرہ اے آئی کھولیں۔",
+      ],
       installAndroidTitle: "اینڈرائیڈ (Chrome)",
       installAndroidSteps: [
         "یہ صفحہ Chrome میں کھولیں۔",

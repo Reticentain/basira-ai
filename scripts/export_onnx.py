@@ -591,6 +591,9 @@ def build_model_card(
             "fitted_on": "eyepacs_val",
         },
         "quality_gate": gate_section,
+        "retinal_check_mode": str(
+            getattr(getattr(cfg, "evaluation", None), "retinal_check_mode", "warn") or "warn"
+        ),
         "retinal_check": retinal_section,
         "feature_probe": feature_probe_section,
         "preprocessing": {
