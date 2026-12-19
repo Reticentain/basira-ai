@@ -1,0 +1,14 @@
+{
+  "appId": "org.basira.ai",
+  "appName": "Basira AI",
+  "webDir": "www",
+  "backgroundColor": "#F7F1E3",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}
