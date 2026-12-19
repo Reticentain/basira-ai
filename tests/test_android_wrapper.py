@@ -26,6 +26,7 @@ def test_capacitor_config_and_wasm_settings() -> None:
     app_js = (_REPO_ROOT / "app" / "js" / "app.js").read_text(encoding="utf-8")
     assert 'new URL("./vendor/ort/", document.baseURI).href' in app_js
     assert "window.ort.env.wasm.numThreads = 1;" in app_js
+    assert "window.Capacitor" in app_js
 
 
 def test_android_workflow_and_docs_present() -> None:
@@ -35,6 +36,10 @@ def test_android_workflow_and_docs_present() -> None:
     assert "npx cap sync android" in wf
     assert "assembleDebug" in wf
     assert "basira-ai-debug-apk" in wf
+    assert "contents: write" in wf
+    assert "apk-latest" in wf
+    assert "basira-ai.apk" in wf
+    assert "--clobber" in wf
 
     doc = (_REPO_ROOT / "docs" / "ANDROID_BUILD.md").read_text(encoding="utf-8")
     assert "basira-ai-debug-apk" in doc

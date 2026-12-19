@@ -3,6 +3,9 @@ name: Build Android Debug APK
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     name: Build Basira AI Debug APK
@@ -50,3 +53,14 @@ jobs:
           name: basira-ai-debug-apk
           path: android-app/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Publish Debug APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp android-app/android/app/build/outputs/apk/debug/app-debug.apk basira-ai.apk
+          if gh release view apk-latest >/dev/null 2>&1; then
+            gh release upload apk-latest basira-ai.apk --clobber
+          else
+            gh release create apk-latest basira-ai.apk --title "Basira AI Android APK (Latest)" --notes "Automated debug APK build from workflow_dispatch."
+          fi
