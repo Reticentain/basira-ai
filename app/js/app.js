@@ -35,7 +35,7 @@
   function isStandaloneInstalled() {
     const standaloneMedia =
       window.matchMedia && window.matchMedia("(display-mode: standalone)").matches;
-    return Boolean(standaloneMedia || window.navigator.standalone === true);
+    return Boolean(standaloneMedia || window.navigator.standalone === true || window.Capacitor);
   }
 
   function updateInstallVisibility() {

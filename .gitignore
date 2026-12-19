@@ -66,3 +66,10 @@ desktop.ini
 tmp/
 scratch/
 local.yaml
+
+# ── Capacitor Android build outputs ───────────────────────────────────────────
+android-app/node_modules/
+android-app/www/
+android-app/android/
+*.apk
+*.aab
