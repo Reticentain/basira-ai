@@ -83,6 +83,9 @@
       </div>
 
       <button id="instructionsContinueBtn" class="capture-label inst-continue-btn" type="button">Continue</button>
+      <div class="action-links">
+        <button id="openInstallFromInstBtn" class="link-btn" type="button">Install on your phone</button>
+      </div>
     </section>
 
     <div id="uploadFlow" class="hidden">
@@ -93,6 +96,7 @@
       <input id="fileInput" class="hidden-input" type="file" accept="image/*" capture />
 
       <div class="action-links">
+        <button id="openInstallFromHomeBtn" class="link-btn" type="button">Install on your phone</button>
         <button id="openInstructionsBtn" class="link-btn" type="button">How it works</button>
       </div>
 
@@ -190,6 +194,32 @@
       </div>
     </section>
     </div>
+
+    <!-- "Install on your phone" card (hidden automatically in standalone mode) -->
+    <section id="installCard" class="card install-card hidden" aria-labelledby="installTitle">
+      <h2 id="installTitle" class="inst-heading">Install on your phone</h2>
+      <p id="installOfflineNote" class="install-note">
+        First load needs internet; after that, the app works completely offline.
+      </p>
+
+      <button id="androidInstallBtn" class="capture-label install-prompt-btn hidden" type="button">
+        Install
+      </button>
+
+      <div class="inst-block">
+        <h3 id="installAndroidTitle">Android (Chrome)</h3>
+        <ol id="installAndroidSteps" class="inst-steps"></ol>
+      </div>
+
+      <div class="inst-block">
+        <h3 id="installIphoneTitle">iPhone (Safari)</h3>
+        <ol id="installIphoneSteps" class="inst-steps"></ol>
+      </div>
+
+      <div class="action-links">
+        <button id="installCloseBtn" class="link-btn" type="button">Back</button>
+      </div>
+    </section>
   </main>
 
   <script src="./vendor/opencv/opencv.js"></script>

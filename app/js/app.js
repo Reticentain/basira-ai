@@ -28,7 +28,52 @@
     lastResult: null,
     splashShown: false,
     splashSkipEnabled: false,
+    deferredInstallPrompt: null,
+    installReturnView: "instructions",
   };
+
+  function isStandaloneInstalled() {
+    const standaloneMedia =
+      window.matchMedia && window.matchMedia("(display-mode: standalone)").matches;
+    return Boolean(standaloneMedia || window.navigator.standalone === true);
+  }
+
+  function updateInstallVisibility() {
+    const installed = isStandaloneInstalled();
+    const btnInst = el("openInstallFromInstBtn");
+    const btnHome = el("openInstallFromHomeBtn");
+    const card = el("installCard");
+    if (btnInst) btnInst.classList.toggle("hidden", installed);
+    if (btnHome) btnHome.classList.toggle("hidden", installed);
+    if (installed && card) card.classList.add("hidden");
+
+    const promptBtn = el("androidInstallBtn");
+    if (promptBtn) {
+      promptBtn.classList.toggle("hidden", installed || !state.deferredInstallPrompt);
+    }
+  }
+
+  function showInstallCard(fromView) {
+    if (isStandaloneInstalled()) return;
+    state.installReturnView = fromView === "upload" ? "upload" : "instructions";
+    const inst = el("instructionsSection");
+    const up = el("uploadFlow");
+    const card = el("installCard");
+    if (inst) inst.classList.add("hidden");
+    if (up) up.classList.add("hidden");
+    if (card) card.classList.remove("hidden");
+    updateInstallVisibility();
+  }
+
+  function closeInstallCard() {
+    const card = el("installCard");
+    if (card) card.classList.add("hidden");
+    if (state.installReturnView === "upload") {
+      showUploadScreen();
+    } else {
+      showInstructionsScreen();
+    }
+  }
 
   function dismissSplash(force = false) {
     if (!force && !state.splashSkipEnabled) return;
@@ -70,15 +115,19 @@
   function showInstructionsScreen() {
     const inst = el("instructionsSection");
     const up = el("uploadFlow");
+    const card = el("installCard");
     if (inst) inst.classList.remove("hidden");
     if (up) up.classList.add("hidden");
+    if (card) card.classList.add("hidden");
   }
 
   function showUploadScreen() {
     const inst = el("instructionsSection");
     const up = el("uploadFlow");
+    const card = el("installCard");
     if (inst) inst.classList.add("hidden");
     if (up) up.classList.remove("hidden");
+    if (card) card.classList.add("hidden");
   }
 
   function el(id) {
@@ -139,6 +188,31 @@
       el("instLimitsBody").textContent = s.instLimitsBody;
       el("instructionsContinueBtn").textContent = s.instContinue;
       el("openInstructionsBtn").textContent = s.howItWorksLink;
+    }
+
+    if (el("installTitle")) {
+      el("installTitle").textContent = s.installTitle;
+      el("installOfflineNote").textContent = s.installOfflineNote;
+      el("androidInstallBtn").textContent = s.installButton;
+      el("installAndroidTitle").textContent = s.installAndroidTitle;
+      el("installIphoneTitle").textContent = s.installIphoneTitle;
+      el("installCloseBtn").textContent = s.installClose;
+      if (el("openInstallFromInstBtn")) el("openInstallFromInstBtn").textContent = s.installLink;
+      if (el("openInstallFromHomeBtn")) el("openInstallFromHomeBtn").textContent = s.installLink;
+
+      const fillSteps = (listId, steps) => {
+        const ol = el(listId);
+        if (!ol) return;
+        ol.innerHTML = "";
+        for (const step of steps) {
+          const li = document.createElement("li");
+          li.textContent = step;
+          ol.appendChild(li);
+        }
+      };
+      fillSteps("installAndroidSteps", s.installAndroidSteps);
+      fillSteps("installIphoneSteps", s.installIphoneSteps);
+      updateInstallVisibility();
     }
 
     if (state.session) {
@@ -554,6 +628,38 @@
     if (el("openInstructionsBtn")) {
       el("openInstructionsBtn").addEventListener("click", showInstructionsScreen);
     }
+    if (el("openInstallFromInstBtn")) {
+      el("openInstallFromInstBtn").addEventListener("click", () => showInstallCard("instructions"));
+    }
+    if (el("openInstallFromHomeBtn")) {
+      el("openInstallFromHomeBtn").addEventListener("click", () => showInstallCard("upload"));
+    }
+    if (el("installCloseBtn")) {
+      el("installCloseBtn").addEventListener("click", closeInstallCard);
+    }
+    if (el("androidInstallBtn")) {
+      el("androidInstallBtn").addEventListener("click", async () => {
+        if (!state.deferredInstallPrompt) return;
+        const promptEv = state.deferredInstallPrompt;
+        state.deferredInstallPrompt = null;
+        await promptEv.prompt();
+        if (promptEv.userChoice) {
+          await promptEv.userChoice;
+        }
+        updateInstallVisibility();
+      });
+    }
+
+    window.addEventListener("beforeinstallprompt", (ev) => {
+      ev.preventDefault();
+      state.deferredInstallPrompt = ev;
+      updateInstallVisibility();
+    });
+    window.addEventListener("appinstalled", () => {
+      state.deferredInstallPrompt = null;
+      updateInstallVisibility();
+    });
+    updateInstallVisibility();
 
     el("captureLabel").addEventListener("click", (ev) => {
       if (!state.cv || !state.session || !state.modelCard) {
