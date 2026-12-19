@@ -41,6 +41,7 @@ async function main() {
   const size = payload.size || 256;
   const retinalCfg = payload.retinal_check;
   const featureOodCfg = retinalCfg?.feature_ood;
+  const featureProbeCfg = payload.feature_probe || retinalCfg?.feature_probe;
   const items = payload.items || [];
 
   const cv = await loadOpenCV();
@@ -53,17 +54,25 @@ async function main() {
     const s1 = BasiraQualityGate.evaluateRetinalCheck(qm, retinalCfg);
 
     let s2 = { available: false, rejected: false, distance: null };
-    if (item.features_f32_hex && item.feature_shape && featureOodCfg?.is_fitted) {
+    let probe = { available: false, rejected: false, prob: null };
+    if (item.features_f32_hex && item.feature_shape) {
       const buf = Buffer.from(item.features_f32_hex, "hex");
       const featF32 = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
-      s2 = BasiraQualityGate.evaluateFeatureOOD(featF32, item.feature_shape, featureOodCfg);
+      if (featureOodCfg?.is_fitted) {
+        s2 = BasiraQualityGate.evaluateFeatureOOD(featF32, item.feature_shape, featureOodCfg);
+      }
+      if (featureProbeCfg?.is_fitted) {
+        probe = BasiraQualityGate.evaluateFeatureProbe(featF32, item.feature_shape, featureProbeCfg);
+      }
     }
 
     out.push({
       s1_rejected: Boolean(s1.rejected),
       s2_rejected: Boolean(s2.rejected),
       s2_distance: s2.distance,
-      rejected: Boolean(s1.rejected || s2.rejected),
+      probe_rejected: Boolean(probe.rejected),
+      probe_prob: probe.prob,
+      rejected: Boolean(s1.rejected || s2.rejected || probe.rejected),
     });
   }
 

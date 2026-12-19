@@ -46,7 +46,7 @@ from basira.data.loaders import read_split_csv
 from basira.eval.calibration import PlattScaler
 from basira.eval.inference import build_and_load_model, find_split_file, run_inference
 from basira.eval.metrics import compute_auc, sensitivity_at_specificity
-from basira.eval.quality import FeatureOODDetector, QualityGate, RetinalImageCheck
+from basira.eval.quality import FeatureOODDetector, FundusFeatureProbe, QualityGate, RetinalImageCheck
 from basira.models.backbone import resolve_timm_backbone_name
 from basira.models.export import (
     convert_onnx_fp32_to_fp16,
@@ -372,6 +372,15 @@ def load_feature_ood_detector(report_dir: pathlib.Path) -> Optional[FeatureOODDe
     return None
 
 
+def load_feature_probe(report_dir: pathlib.Path) -> Optional[FundusFeatureProbe]:
+    """Load supervised FundusFeatureProbe from reports/<run>/quality/feature_probe.json if present."""
+    probe_file = report_dir / "quality" / "feature_probe.json"
+    if probe_file.exists():
+        with open(probe_file, "r", encoding="utf-8") as f:
+            return FundusFeatureProbe.from_dict(json.load(f))
+    return None
+
+
 def build_model_card(
     run_name: str,
     backbone: str,
@@ -389,6 +398,7 @@ def build_model_card(
     max_auc_drop: float = 0.02,
     df_q: Optional[pd.DataFrame] = None,
     feature_ood: Optional[FeatureOODDetector] = None,
+    feature_probe: Optional[FundusFeatureProbe] = None,
 ) -> dict[str, Any]:
     """Build app-ready model_card.json payload."""
     if recommended is None:
@@ -510,6 +520,11 @@ def build_model_card(
     else:
         retinal_section["feature_ood"] = {"is_fitted": False, "message": "Not a retinal image"}
 
+    if feature_probe is not None and feature_probe.is_fitted:
+        feature_probe_section = feature_probe.to_dict()
+    else:
+        feature_probe_section = {"is_fitted": False, "message": "Not a retinal image"}
+
     clahe_on = bool(cfg.image.apply_clahe)
     clahe_clip = float(cfg.image.clahe_clip_limit)
     clahe_grid = [int(x) for x in cfg.image.clahe_tile_grid]
@@ -577,6 +592,7 @@ def build_model_card(
         },
         "quality_gate": gate_section,
         "retinal_check": retinal_section,
+        "feature_probe": feature_probe_section,
         "preprocessing": {
             "cache_tag": cache_tag,
             "apply_border_crop": bool(cfg.image.apply_border_crop),
@@ -715,6 +731,7 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     gate, retinal_check, df_q = load_quality_gate_and_retinal_check(report_dir, run_name=run_name)
     feature_ood = load_feature_ood_detector(report_dir)
+    feature_probe = load_feature_probe(report_dir)
 
     if args.refresh_card:
         export_res_file = report_dir / "export_results.json"
@@ -755,6 +772,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             max_auc_drop=target_max_drop,
             df_q=df_q,
             feature_ood=feature_ood,
+            feature_probe=feature_probe,
         )
         save_text_atomic(json.dumps(model_card, indent=2), report_dir / "model_card.json")
         print(f"✓ Refreshed model card : {report_dir / 'model_card.json'}")
@@ -1071,6 +1089,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         max_auc_drop=target_max_drop,
         df_q=df_q,
         feature_ood=feature_ood,
+        feature_probe=feature_probe,
     )
     save_text_atomic(json.dumps(model_card, indent=2), report_dir / "model_card.json")
 

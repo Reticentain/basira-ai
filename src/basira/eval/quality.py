@@ -716,3 +716,158 @@ class FeatureOODDetector:
             obj.pca_components = np.asarray(data["pca_components"], dtype=np.float64)
             obj.eigenvalues = np.asarray(data["eigenvalues"], dtype=np.float64)
         return obj
+
+
+class FundusFeatureProbe:
+    """
+    Supervised linear probe (LogisticRegression with class_weight='balanced') on
+    pooled 1280-d ONNX `last_features` to distinguish fundus images from non-fundus images.
+
+    Training uses EyePACS train (positives) and Food101/STL-10 train (negatives).
+    Threshold tuning uses EyePACS val + held-out Food101/STL-10 test negatives so that
+    EyePACS val false-reject rate <= max_val_frr (1%). External clinical datasets
+    (APTOS, Messidor-2, IDRiD) and unseen OOD datasets (CIFAR-100, Caltech101) are
+    strictly held-out for evaluation only.
+    """
+
+    def __init__(self, max_val_frr: float = 0.01) -> None:
+        self.max_val_frr = float(max_val_frr)
+        self.feature_dim: int = 0
+        self.weights: Optional[np.ndarray] = None
+        self.bias: float = 0.0
+        self.threshold: float = 0.5
+        self.is_fitted: bool = False
+
+    def fit(
+        self,
+        pos_features: np.ndarray,
+        neg_features: np.ndarray,
+        C: float = 1.0,
+        max_iter: int = 1000,
+        seed: int = 42,
+    ) -> FundusFeatureProbe:
+        """Train balanced LogisticRegression on pooled (N, C) features."""
+        from sklearn.linear_model import LogisticRegression
+
+        x_pos = global_avg_pool_features(pos_features)
+        x_neg = global_avg_pool_features(neg_features)
+        if x_pos.ndim != 2 or x_neg.ndim != 2 or x_pos.shape[1] != x_neg.shape[1]:
+            raise ValueError(f"Mismatched feature shapes: pos={x_pos.shape}, neg={x_neg.shape}")
+
+        X = np.vstack([x_pos, x_neg])
+        y = np.concatenate([np.ones(len(x_pos), dtype=np.int64), np.zeros(len(x_neg), dtype=np.int64)])
+
+        clf = LogisticRegression(
+            class_weight="balanced",
+            C=float(C),
+            max_iter=int(max_iter),
+            random_state=int(seed),
+        )
+        clf.fit(X, y)
+
+        self.feature_dim = int(X.shape[1])
+        self.weights = clf.coef_[0].astype(np.float64)
+        self.bias = float(clf.intercept_[0])
+        self.is_fitted = True
+        self.threshold = 0.5
+        return self
+
+    def tune_threshold(
+        self,
+        val_pos_features: np.ndarray,
+        val_neg_features: Optional[np.ndarray] = None,
+        max_val_frr: Optional[float] = None,
+    ) -> float:
+        """
+        Tune decision threshold on eyepacs_val (+ optional held-out negatives)
+        so that eyepacs_val FRR <= max_val_frr (default 0.01).
+        """
+        if not self.is_fitted:
+            raise RuntimeError("FundusFeatureProbe must be fitted before tuning threshold.")
+        target_frr = float(self.max_val_frr if max_val_frr is None else max_val_frr)
+        self.max_val_frr = target_frr
+
+        p_pos = np.asarray(self.predict_proba(val_pos_features), dtype=np.float64)
+        # Candidate thresholds from sorted validation fundus probabilities
+        sorted_pos = np.sort(p_pos)
+        max_allowed_rej = int(np.floor(target_frr * len(sorted_pos)))
+        # Any threshold <= sorted_pos[max_allowed_rej] rejects at most max_allowed_rej samples
+        upper_bound = float(sorted_pos[min(max_allowed_rej, len(sorted_pos) - 1)])
+
+        if val_neg_features is not None and len(val_neg_features) > 0:
+            p_neg = np.asarray(self.predict_proba(val_neg_features), dtype=np.float64)
+            candidates = np.unique(np.concatenate([[upper_bound], sorted_pos[: max_allowed_rej + 1]]))
+            best_thr = upper_bound
+            best_neg_rej = -1.0
+            for thr in candidates:
+                if thr > upper_bound + 1e-12:
+                    continue
+                val_frr = float(np.mean(p_pos < thr))
+                if val_frr <= target_frr + 1e-12:
+                    neg_rej = float(np.mean(p_neg < thr))
+                    if neg_rej > best_neg_rej or (abs(neg_rej - best_neg_rej) < 1e-12 and thr > best_thr):
+                        best_neg_rej = neg_rej
+                        best_thr = float(thr)
+            self.threshold = float(best_thr)
+        else:
+            self.threshold = float(upper_bound)
+        return self.threshold
+
+    def predict_proba(self, features: np.ndarray) -> np.ndarray:
+        """Return P(fundus) in [0, 1] using dot product + bias + sigmoid."""
+        if not self.is_fitted or self.weights is None:
+            raise RuntimeError("FundusFeatureProbe is not fitted.")
+        x = np.asarray(features, dtype=np.float64)
+        single = x.ndim == 1 or x.ndim == 3
+        if x.ndim == 3 or x.ndim == 4:
+            x = global_avg_pool_features(x)
+        if x.ndim == 1:
+            x = x[np.newaxis, :]
+        logits = np.clip(x @ self.weights + self.bias, -60.0, 60.0)
+        probs = 1.0 / (1.0 + np.exp(-logits))
+        return probs[0] if single else probs
+
+    def check_single(self, features: np.ndarray) -> dict[str, Any]:
+        """Evaluate supervised probe on a single (C, H, W) or (C,) feature array."""
+        prob = float(self.predict_proba(features))
+        rejected = bool(prob < self.threshold)
+        return {
+            "is_retinal": not rejected,
+            "rejected": rejected,
+            "prob": prob,
+            "threshold": float(self.threshold),
+            "message": "Not a retinal image" if rejected else "Retinal image OK",
+            "reasons": ["feature_probe"] if rejected else [],
+        }
+
+    def predict(self, pooled_features: np.ndarray) -> np.ndarray:
+        """Return boolean array (True = rejected / Not a retinal image)."""
+        probs = self.predict_proba(pooled_features)
+        return np.asarray(probs < self.threshold, dtype=bool)
+
+    def to_dict(self) -> dict[str, Any]:
+        if not self.is_fitted or self.weights is None:
+            return {"is_fitted": False, "message": "Not a retinal image"}
+        return {
+            "is_fitted": True,
+            "model_type": "logistic_regression_balanced",
+            "fitted_on": "eyepacs_train_vs_food101_stl10_train",
+            "threshold_tuned_on": "eyepacs_val_and_food101_stl10_test",
+            "max_val_frr": float(self.max_val_frr),
+            "feature_dim": int(self.feature_dim),
+            "threshold": round(float(self.threshold), 6),
+            "bias": round(float(self.bias), 6),
+            "weights": np.round(self.weights, 6).tolist(),
+            "message": "Not a retinal image",
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FundusFeatureProbe:
+        obj = cls(max_val_frr=float(data.get("max_val_frr", 0.01)))
+        obj.feature_dim = int(data.get("feature_dim", 0))
+        obj.bias = float(data.get("bias", 0.0))
+        obj.threshold = float(data.get("threshold", 0.5))
+        obj.is_fitted = bool(data.get("is_fitted", False))
+        if obj.is_fitted and "weights" in data:
+            obj.weights = np.asarray(data["weights"], dtype=np.float64)
+        return obj

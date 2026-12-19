@@ -335,29 +335,7 @@
     };
   }
 
-  /**
-   * Stage-2 Feature-based OOD check on global-average-pooled `last_features`.
-   * Computes Mahalanobis distance in the PCA subspace fitted on eyepacs_val.
-   */
-  function evaluateFeatureOOD(lastFeatures, featureShape, featureOodCfg) {
-    if (
-      !featureOodCfg ||
-      !featureOodCfg.is_fitted ||
-      !lastFeatures ||
-      !featureOodCfg.mean ||
-      !featureOodCfg.pca_components ||
-      !featureOodCfg.eigenvalues
-    ) {
-      return {
-        available: false,
-        rejected: false,
-        distance: null,
-        threshold: null,
-        message: "Not a retinal image",
-        reasons: [],
-      };
-    }
-
+  function poolLastFeatures(lastFeatures, featureShape) {
     let channels = 0;
     let spatial = 1;
     if (Array.isArray(featureShape) && featureShape.length === 4) {
@@ -381,6 +359,34 @@
       }
       pooled[c] = s * invSpatial;
     }
+    return pooled;
+  }
+
+  /**
+   * Stage-2 Feature-based OOD check on global-average-pooled `last_features`.
+   * Computes Mahalanobis distance in the PCA subspace fitted on eyepacs_val.
+   */
+  function evaluateFeatureOOD(lastFeatures, featureShape, featureOodCfg) {
+    if (
+      !featureOodCfg ||
+      !featureOodCfg.is_fitted ||
+      !lastFeatures ||
+      !featureOodCfg.mean ||
+      !featureOodCfg.pca_components ||
+      !featureOodCfg.eigenvalues
+    ) {
+      return {
+        available: false,
+        rejected: false,
+        distance: null,
+        threshold: null,
+        message: "Not a retinal image",
+        reasons: [],
+      };
+    }
+
+    const pooled = poolLastFeatures(lastFeatures, featureShape);
+    const channels = pooled.length;
 
     const mean = featureOodCfg.mean;
     const comps = featureOodCfg.pca_components;
@@ -410,11 +416,56 @@
     };
   }
 
+  /**
+   * Supervised "is-fundus" linear probe (dot product + bias + sigmoid) on pooled `last_features`.
+   */
+  function evaluateFeatureProbe(lastFeatures, featureShape, featureProbeCfg) {
+    if (
+      !featureProbeCfg ||
+      !featureProbeCfg.is_fitted ||
+      !lastFeatures ||
+      !Array.isArray(featureProbeCfg.weights)
+    ) {
+      return {
+        available: false,
+        rejected: false,
+        prob: null,
+        threshold: null,
+        message: "Not a retinal image",
+        reasons: [],
+      };
+    }
+
+    const pooled = poolLastFeatures(lastFeatures, featureShape);
+    const weights = featureProbeCfg.weights;
+    const bias = Number(featureProbeCfg.bias ?? 0.0);
+    const threshold = Number(featureProbeCfg.threshold ?? 0.5);
+    const n = Math.min(pooled.length, weights.length);
+
+    let z = bias;
+    for (let c = 0; c < n; c++) {
+      z += pooled[c] * Number(weights[c]);
+    }
+    const zClamped = Math.max(-60.0, Math.min(60.0, z));
+    const prob = 1.0 / (1.0 + Math.exp(-zClamped));
+    const rejected = prob < threshold;
+
+    return {
+      available: true,
+      rejected,
+      prob,
+      threshold,
+      message: featureProbeCfg.message || "Not a retinal image",
+      reasons: rejected ? ["feature_probe"] : [],
+    };
+  }
+
   return {
     binaryFillHoles,
     computeImageQualityMetrics,
     evaluateQualityGate,
     evaluateRetinalCheck,
     evaluateFeatureOOD,
+    evaluateFeatureProbe,
   };
 });

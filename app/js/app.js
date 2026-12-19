@@ -243,6 +243,7 @@
         rb_ratio: s.reasonColorRb,
         corner_black_fraction: s.reasonCornerBlack,
         feature_ood: s.reasonFeatureOod,
+        feature_probe: s.reasonFeatureProbe,
       };
       const list = el("retakeReasons");
       list.innerHTML = "";
@@ -466,17 +467,26 @@
         state.lastFeatureShape = null;
       }
 
-      // Stage-2 Retinal Check: Feature-based Mahalanobis OOD check on pooled last_features
+      // Stage-2 Retinal Checks: Mahalanobis FeatureOOD + supervised FeatureProbe on pooled last_features
       const oodRes = window.BasiraQualityGate.evaluateFeatureOOD(
         state.lastFeatures,
         state.lastFeatureShape,
         card.retinal_check?.feature_ood
       );
+      const probeRes = window.BasiraQualityGate.evaluateFeatureProbe(
+        state.lastFeatures,
+        state.lastFeatureShape,
+        card.feature_probe || card.retinal_check?.feature_probe
+      );
       const tInfEnd = performance.now();
 
-      if (oodRes.rejected) {
+      if (oodRes.rejected || probeRes.rejected) {
         state.lastFeatures = null;
         state.lastFeatureShape = null;
+        const combinedReasons = [
+          ...(oodRes.reasons || []),
+          ...(probeRes.reasons || []),
+        ];
         const timing = {
           preprocessMs,
           qualityGateMs,
@@ -486,7 +496,11 @@
         console.log("[Basira Latency]", timing);
         renderResult({
           quality: qGate,
-          retinalCheck: oodRes,
+          retinalCheck: {
+            rejected: true,
+            message: "Not a retinal image",
+            reasons: combinedReasons,
+          },
           nonRetinal: true,
           rejected: true,
           timing,

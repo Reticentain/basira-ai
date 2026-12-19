@@ -256,7 +256,24 @@ function runOfflineAssetsAndUITests(cv) {
   assert.equal(oodRes.rejected, true);
   assert.equal(oodRes.message, "Not a retinal image");
 
-  console.log("[PASS] Offline PWA assets, EN/UR RTL i18n, Stage-1 OpenCV.js preprocessing, 5% Quality Gate, and RetinalImageCheck (S1+S2) checks passed (20 synthetic images).");
+  // Supervised FeatureProbe parity check in JS (dot product + bias + sigmoid)
+  const mockProbeCfg = {
+    is_fitted: true,
+    bias: -0.5,
+    threshold: 0.5,
+    weights: [1.0, 1.0, 0.0, 0.0],
+    message: "Not a retinal image",
+  };
+  const posFeat = new Float32Array([2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+  const negFeat = new Float32Array([-2.0, -2.0, -2.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+  const posProbeRes = BasiraQualityGate.evaluateFeatureProbe(posFeat, [1, 4, 2, 2], mockProbeCfg);
+  const negProbeRes = BasiraQualityGate.evaluateFeatureProbe(negFeat, [1, 4, 2, 2], mockProbeCfg);
+  assert.equal(posProbeRes.rejected, false);
+  assert.equal(negProbeRes.rejected, true);
+  assert.equal(negProbeRes.message, "Not a retinal image");
+  assert.ok(Math.abs(posProbeRes.prob - 1.0 / (1.0 + Math.exp(-2.5))) < 1e-6);
+
+  console.log("[PASS] Offline PWA assets, EN/UR RTL i18n, Stage-1 OpenCV.js preprocessing, 5% Quality Gate, and RetinalImageCheck (S1+S2+Probe) checks passed (20 synthetic images).");
 }
 
 async function runRealDataParityAndAuc(cv, args) {
