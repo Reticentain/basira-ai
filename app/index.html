@@ -93,10 +93,17 @@
       <p id="uploadFundusNote" class="upload-fundus-note">
         Use only retinal fundus photographs. Photos of objects, people or screens give meaningless results.
       </p>
-      <label id="captureLabel" class="capture-label" for="fileInput">
-        Take Photo / Choose Image
-      </label>
-      <input id="fileInput" class="hidden-input" type="file" accept="image/*" capture />
+      <div class="capture-actions">
+        <label id="captureLabel" class="capture-label" for="cameraInput">
+          Take photo
+        </label>
+        <input id="cameraInput" class="hidden-input" type="file" accept="image/*" capture="environment" />
+
+        <label id="galleryLabel" class="capture-label gallery-label" for="fileInput">
+          Choose from gallery
+        </label>
+        <input id="fileInput" class="hidden-input" type="file" accept="image/*" />
+      </div>
 
       <div class="action-links">
         <button id="openInstallFromHomeBtn" class="link-btn" type="button">Install on your phone</button>

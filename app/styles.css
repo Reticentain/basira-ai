@@ -422,10 +422,27 @@ html[dir="rtl"] body {
   text-align: center;
 }
 
+.capture-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .capture-label:hover,
 .capture-label:focus-visible {
   background: #DF5638;
   color: var(--teal-dark);
+}
+
+.gallery-label {
+  background: var(--teal);
+  color: var(--bg);
+}
+
+.gallery-label:hover,
+.gallery-label:focus-visible {
+  background: var(--teal-dark);
+  color: var(--bg);
 }
 
 .capture-label.disabled {

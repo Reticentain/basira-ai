@@ -397,10 +397,17 @@ im.save(sys.argv[1], format="JPEG", quality=85, exif=exif.tobytes())
     await page.waitForFunction(
       () => {
         const lbl = document.getElementById("captureLabel");
-        return lbl && !lbl.classList.contains("disabled");
+        const gal = document.getElementById("galleryLabel");
+        return lbl && !lbl.classList.contains("disabled") && gal && !gal.classList.contains("disabled");
       },
       { timeout: 60000 }
     );
+    const inputAttrs = await page.evaluate(() => ({
+      cameraCapture: document.getElementById("cameraInput")?.getAttribute("capture"),
+      galleryCapture: document.getElementById("fileInput")?.getAttribute("capture"),
+    }));
+    assert.equal(inputAttrs.cameraCapture, "environment");
+    assert.equal(inputAttrs.galleryCapture, null);
     await page.setInputFiles("#fileInput", tmpPng);
     await page.waitForFunction(
       () => !document.getElementById("resultSection").classList.contains("hidden"),

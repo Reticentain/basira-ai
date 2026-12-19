@@ -148,6 +148,13 @@
     if (card) card.classList.add("hidden");
   }
 
+  function setCaptureDisabled(disabled) {
+    const cap = el("captureLabel");
+    const gal = el("galleryLabel");
+    if (cap) cap.classList.toggle("disabled", Boolean(disabled));
+    if (gal) gal.classList.toggle("disabled", Boolean(disabled));
+  }
+
   function el(id) {
     return document.getElementById(id);
   }
@@ -167,6 +174,7 @@
     el("langToggle").textContent = s.toggleLabel;
     el("offlineBadge").textContent = s.offlineBadge;
     el("captureLabel").textContent = s.captureButton;
+    if (el("galleryLabel")) el("galleryLabel").textContent = s.galleryButton;
     if (el("uploadFundusNote")) el("uploadFundusNote").textContent = s.uploadFundusNote;
     if (el("retinalWarnTitle")) el("retinalWarnTitle").textContent = s.retinalWarnTitle;
     if (el("retinalWarnBody")) el("retinalWarnBody").textContent = s.retinalWarnBody;
@@ -792,19 +800,23 @@
     });
     updateInstallVisibility();
 
-    el("captureLabel").addEventListener("click", (ev) => {
+    const onCaptureClick = (ev) => {
       if (!state.cv || !state.session || !state.modelCard) {
         ev.preventDefault();
         const s = window.BasiraI18n.STRINGS[state.lang];
         showErrorBanner(s.errorTitle, s.errorNotReady);
       }
-    });
+    };
+    el("captureLabel").addEventListener("click", onCaptureClick);
+    if (el("galleryLabel")) el("galleryLabel").addEventListener("click", onCaptureClick);
 
-    el("fileInput").addEventListener("change", (ev) => {
+    const onImageSelected = (ev) => {
       const f = ev.target.files && ev.target.files[0];
       if (f) processFile(f);
       ev.target.value = "";
-    });
+    };
+    if (el("cameraInput")) el("cameraInput").addEventListener("change", onImageSelected);
+    el("fileInput").addEventListener("change", onImageSelected);
 
     if (el("showAnywayBtn")) {
       el("showAnywayBtn").addEventListener("click", async () => {
@@ -869,17 +881,17 @@
         });
         state.sessionError = null;
         state.modelMissing = false;
-        el("captureLabel").classList.remove("disabled");
+        setCaptureDisabled(false);
       } catch (err) {
         console.error("[Basira] Failed to load custom ONNX model:", err);
         state.session = null;
         state.sessionError = err && err.message ? err.message : String(err);
-        el("captureLabel").classList.add("disabled");
+        setCaptureDisabled(true);
       }
       applyLanguage(state.lang);
     });
 
-    el("captureLabel").classList.add("disabled");
+    setCaptureDisabled(true);
     applyLanguage("en");
 
     // 1. Resolve vendored OpenCV.js
@@ -911,7 +923,7 @@
           });
           state.sessionError = null;
           state.modelMissing = false;
-          el("captureLabel").classList.remove("disabled");
+          setCaptureDisabled(false);
         } catch (sessErr) {
           console.error("[Basira] Failed to create ONNX session:", sessErr);
           state.session = null;

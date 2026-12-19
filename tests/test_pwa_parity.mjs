@@ -145,7 +145,16 @@ function runOfflineAssetsAndUITests(cv) {
 
   // Verify input capture, i18n EN/UR RTL, and mandatory disclaimer
   const html = fs.readFileSync(path.join(APP_DIR, "index.html"), "utf8");
-  assert.ok(html.includes('accept="image/*"') && html.includes("capture"), "Missing camera/gallery capture input");
+  assert.ok(html.includes('id="cameraInput"') && html.includes('capture="environment"'), "Missing camera input with capture=environment");
+  assert.ok(
+    /<input\b[^>]*id="fileInput"[^>]*accept="image\/\*"[^>]*>/i.test(html) &&
+      !/<input\b[^>]*id="fileInput"[^>]*capture/i.test(html),
+    "Gallery fileInput must accept image/* without capture attribute"
+  );
+  assert.equal(BasiraI18n.STRINGS.en.captureButton, "Take photo");
+  assert.equal(BasiraI18n.STRINGS.en.galleryButton, "Choose from gallery");
+  assert.ok(BasiraI18n.STRINGS.ur.captureButton.length > 0);
+  assert.ok(BasiraI18n.STRINGS.ur.galleryButton.length > 0);
   assert.equal(BasiraI18n.STRINGS.en.dir, "ltr");
   assert.equal(BasiraI18n.STRINGS.ur.dir, "rtl");
   assert.ok(BasiraI18n.STRINGS.en.disclaimerText.toLowerCase().includes("not a medical device"));
